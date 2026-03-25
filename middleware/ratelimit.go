@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
 )
 
 // limiter 限流器接口，不同算法实现此接口

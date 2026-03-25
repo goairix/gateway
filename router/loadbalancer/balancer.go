@@ -3,7 +3,7 @@ package loadbalancer
 import (
 	"net/http"
 
-	"github.com/dysodeng/gateway/discovery"
+	"hxsyai.com/ai/doctor-platform/gateway/discovery"
 )
 
 // Balancer 定义负载均衡策略接口

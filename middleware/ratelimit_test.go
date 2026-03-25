@@ -5,7 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/dysodeng/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
 )
 
 // TestRateLimit_UnderLimit 验证请求数未超限时，所有请求均通过

@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
 	"github.com/golang-jwt/jwt/v5"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
 )
 
 // NewAuth 创建认证中间件，根据认证方案类型分发到对应的认证逻辑
@@ -169,7 +169,7 @@ func newOAuth2Auth(cfg *config.OAuth2Config, optional bool) Middleware {
 				http.Error(w, "认证服务不可用", http.StatusServiceUnavailable)
 				return
 			}
-			defer resp.Body.Close()
+			defer func() { _ = resp.Body.Close() }()
 
 			var result map[string]interface{}
 			if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {

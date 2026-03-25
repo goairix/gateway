@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dysodeng/gateway/sdk"
 	"github.com/google/uuid"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"hxsyai.com/ai/doctor-platform/gateway/sdk"
 )
 
 // 服务实例状态常量，与网关 discovery 侧保持一致

@@ -10,12 +10,12 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
-	"github.com/dysodeng/gateway/pkg/logger"
-	"github.com/dysodeng/gateway/pkg/metrics"
-	"github.com/dysodeng/gateway/pkg/trace"
-	"github.com/dysodeng/gateway/server"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/discovery"
+	"hxsyai.com/ai/doctor-platform/gateway/pkg/logger"
+	"hxsyai.com/ai/doctor-platform/gateway/pkg/metrics"
+	"hxsyai.com/ai/doctor-platform/gateway/pkg/trace"
+	"hxsyai.com/ai/doctor-platform/gateway/server"
 )
 
 // application 封装网关应用的生命周期管理

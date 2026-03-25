@@ -1,4 +1,4 @@
-module github.com/dysodeng/gateway
+module hxsyai.com/ai/doctor-platform/gateway
 
 go 1.25.0
 

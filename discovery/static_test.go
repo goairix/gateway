@@ -3,7 +3,7 @@ package discovery
 import (
 	"testing"
 
-	"github.com/dysodeng/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
 )
 
 func TestStaticDiscovery_GetInstances(t *testing.T) {

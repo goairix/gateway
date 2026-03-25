@@ -3,7 +3,7 @@ package middleware
 import (
 	"net/http"
 
-	"github.com/dysodeng/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
 )
 
 // NewRewrite 创建请求重写中间件

@@ -5,14 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
 )
 
 // buildSignature 计算 HMAC-SHA256 签名，用于测试辅助
@@ -22,13 +21,6 @@ func buildSignature(secret, body, timestamp string) string {
 	mac.Write([]byte(body + timestamp))
 	return hex.EncodeToString(mac.Sum(nil))
 }
-
-// captureBody 用于在请求签名验证后仍能读取请求体的测试 Handler
-var captureBodyHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-	data, _ := io.ReadAll(r.Body)
-	fmt.Fprintf(w, "%s", data)
-	w.WriteHeader(http.StatusOK)
-})
 
 // newRequestSignConfig 创建用于测试的请求签名配置
 func newRequestSignConfig(enabled bool) config.RequestSignConfig {

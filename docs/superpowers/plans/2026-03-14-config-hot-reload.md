@@ -473,8 +473,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/discovery"
 )
 
 // stubDiscovery 用于测试的 stub 服务发现

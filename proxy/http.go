@@ -6,7 +6,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/dysodeng/gateway/discovery"
+	"hxsyai.com/ai/doctor-platform/gateway/discovery"
 )
 
 // HTTPProxy HTTP 反向代理

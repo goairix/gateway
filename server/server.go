@@ -8,13 +8,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
-	"github.com/dysodeng/gateway/middleware"
-	"github.com/dysodeng/gateway/pkg/health"
-	"github.com/dysodeng/gateway/proxy"
-	"github.com/dysodeng/gateway/router"
-	"github.com/dysodeng/gateway/router/loadbalancer"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/discovery"
+	"hxsyai.com/ai/doctor-platform/gateway/middleware"
+	"hxsyai.com/ai/doctor-platform/gateway/pkg/health"
+	"hxsyai.com/ai/doctor-platform/gateway/proxy"
+	"hxsyai.com/ai/doctor-platform/gateway/router"
+	"hxsyai.com/ai/doctor-platform/gateway/router/loadbalancer"
 )
 
 // Server 网关 HTTP 服务器

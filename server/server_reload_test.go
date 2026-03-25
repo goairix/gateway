@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/discovery"
 )
 
 func TestServer_Reload(t *testing.T) {

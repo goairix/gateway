@@ -4,7 +4,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 
-	"github.com/dysodeng/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
 )
 
 // ResolveCanary 根据灰度规则决定目标服务名。

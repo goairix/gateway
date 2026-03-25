@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
 	"github.com/gorilla/websocket"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/discovery"
 )
 
 // TestDispatcher_HTTP 测试普通 GET 请求被调度到 HTTP 代理
@@ -19,7 +19,7 @@ func TestDispatcher_HTTP(t *testing.T) {
 	// 创建模拟后端 HTTP 服务器
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("hello from http backend"))
+		_, _ = w.Write([]byte("hello from http backend"))
 	}))
 	defer backend.Close()
 
@@ -39,7 +39,7 @@ func TestDispatcher_HTTP(t *testing.T) {
 	d.Forward(rec, req, route, instance)
 
 	resp := rec.Result()
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	// 验证状态码
 	if resp.StatusCode != http.StatusOK {
@@ -67,13 +67,13 @@ func TestDispatcher_WebSocket(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		for {
 			msgType, msg, err := conn.ReadMessage()
 			if err != nil {
 				break
 			}
-			conn.WriteMessage(msgType, msg)
+			_ = conn.WriteMessage(msgType, msg)
 		}
 	}))
 	defer backend.Close()
@@ -96,7 +96,7 @@ func TestDispatcher_WebSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("连接网关 WebSocket 失败: %v", err)
 	}
-	defer clientConn.Close()
+	defer func() { _ = clientConn.Close() }()
 
 	// 发送消息并验证 echo 返回
 	testMsg := "websocket dispatch test"
@@ -104,7 +104,7 @@ func TestDispatcher_WebSocket(t *testing.T) {
 		t.Fatalf("发送消息失败: %v", err)
 	}
 
-	clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	_, received, err := clientConn.ReadMessage()
 	if err != nil {
 		t.Fatalf("读取消息失败: %v", err)
@@ -125,13 +125,13 @@ func TestDispatcher_WebSocket_MultiValueConnection(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		for {
 			msgType, msg, err := conn.ReadMessage()
 			if err != nil {
 				break
 			}
-			conn.WriteMessage(msgType, msg)
+			_ = conn.WriteMessage(msgType, msg)
 		}
 	}))
 	defer backend.Close()
@@ -182,7 +182,7 @@ func TestDispatcher_SSE(t *testing.T) {
 			http.Error(w, "不支持 Flusher", http.StatusInternalServerError)
 			return
 		}
-		w.Write([]byte("data: sse event\n\n"))
+		_, _ = w.Write([]byte("data: sse event\n\n"))
 		flusher.Flush()
 	}))
 	defer backend.Close()
@@ -204,7 +204,7 @@ func TestDispatcher_SSE(t *testing.T) {
 	d.Forward(rec, req, route, instance)
 
 	resp := rec.Result()
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	// 验证 Content-Type 为 SSE
 	contentType := resp.Header.Get("Content-Type")

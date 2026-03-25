@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/discovery"
 )
 
 // mockDiscovery 用于测试的静态服务发现
@@ -34,7 +34,7 @@ func TestServerRouteAndProxy(t *testing.T) {
 	// 启动模拟后端
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("backend-ok"))
+		_, _ = w.Write([]byte("backend-ok"))
 	}))
 	defer backend.Close()
 
@@ -46,7 +46,7 @@ func TestServerRouteAndProxy(t *testing.T) {
 			Listen:          ":0",
 			ShutdownTimeout: 5 * time.Second,
 		},
-		Health: config.HealthConfig{Path: "/health"},
+		Health:  config.HealthConfig{Path: "/health"},
 		Metrics: config.MetricsConfig{Enabled: false},
 		CORS: config.CORSConfig{
 			AllowedOrigins: []string{"*"},
@@ -84,7 +84,7 @@ func TestServerRouteAndProxy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("请求失败: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
@@ -99,7 +99,7 @@ func TestServerRouteAndProxy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("健康检查请求失败: %v", err)
 	}
-	defer resp2.Body.Close()
+	defer func() { _ = resp2.Body.Close() }()
 	if resp2.StatusCode != http.StatusOK {
 		t.Errorf("健康检查期望 200，实际 %d", resp2.StatusCode)
 	}
@@ -109,7 +109,7 @@ func TestServerRouteAndProxy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("请求失败: %v", err)
 	}
-	defer resp3.Body.Close()
+	defer func() { _ = resp3.Body.Close() }()
 	if resp3.StatusCode != http.StatusNotFound {
 		t.Errorf("未匹配路由期望 404，实际 %d", resp3.StatusCode)
 	}
@@ -134,7 +134,7 @@ func parseHostPort(t *testing.T, rawURL string) (string, int) {
 func TestServerMaxRequestBodySize(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		w.Write(body)
+		_, _ = w.Write(body)
 	}))
 	defer backend.Close()
 
@@ -175,7 +175,7 @@ func TestServerMaxRequestBodySize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("请求失败: %v", err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("小请求体期望 200，实际 %d", resp.StatusCode)
 	}
@@ -186,7 +186,7 @@ func TestServerMaxRequestBodySize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("请求失败: %v", err)
 	}
-	resp2.Body.Close()
+	_ = resp2.Body.Close()
 	// MaxBytesReader 会导致后端读取失败，返回 413 或 502
 	if resp2.StatusCode == http.StatusOK {
 		t.Errorf("超大请求体不应返回 200")

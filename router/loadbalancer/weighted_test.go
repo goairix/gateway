@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/dysodeng/gateway/discovery"
+	"hxsyai.com/ai/doctor-platform/gateway/discovery"
 )
 
 // TestWeightedRoundRobin_Proportional 测试加权轮询按权重比例分配流量

@@ -6,7 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/dysodeng/gateway/discovery"
+	"hxsyai.com/ai/doctor-platform/gateway/discovery"
 )
 
 // TestHTTPProxy_Forward 测试 HTTP 反向代理基本转发功能
@@ -14,7 +14,7 @@ func TestHTTPProxy_Forward(t *testing.T) {
 	// 创建模拟后端服务器
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("hello from backend"))
+		_, _ = w.Write([]byte("hello from backend"))
 	}))
 	defer backend.Close()
 
@@ -34,7 +34,7 @@ func TestHTTPProxy_Forward(t *testing.T) {
 	proxy.Forward(rec, req, instance, false, "")
 
 	resp := rec.Result()
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	// 验证状态码
 	if resp.StatusCode != http.StatusOK {

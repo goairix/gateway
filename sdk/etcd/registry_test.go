@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dysodeng/gateway/sdk"
+	"hxsyai.com/ai/doctor-platform/gateway/sdk"
 )
 
 func TestDefaultOptions(t *testing.T) {

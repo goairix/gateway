@@ -5,7 +5,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 
-	"github.com/dysodeng/gateway/discovery"
+	"hxsyai.com/ai/doctor-platform/gateway/discovery"
 )
 
 // Random 随机负载均衡策略，使用 math/rand/v2 生成随机索引

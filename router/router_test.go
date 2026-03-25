@@ -5,7 +5,7 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/dysodeng/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
 )
 
 // TestRouter_Match 测试基本路由匹配逻辑，验证不同路径能匹配到正确的路由，未匹配路径返回 false

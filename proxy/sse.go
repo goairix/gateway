@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/discovery"
 )
 
 // SSEProxy SSE 透明代理，支持 keepalive 心跳和客户端重连配置

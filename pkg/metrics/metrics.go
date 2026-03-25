@@ -9,12 +9,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
 )
 
 // 全局 meter 实例，由 InitMetrics 初始化后供各函数使用
@@ -76,7 +76,7 @@ func InitMetrics(cfg config.MetricsConfig) (shutdown func(context.Context) error
 		)
 
 		// 获取全局 meter 实例，Scope 名称使用模块路径
-		globalMeter = globalProvider.Meter("github.com/dysodeng/gateway")
+		globalMeter = globalProvider.Meter("hxsyai.com/ai/doctor-platform/gateway")
 
 		// 注册 gateway_request_total 计数器
 		requestCounter, initErr = globalMeter.Int64Counter(

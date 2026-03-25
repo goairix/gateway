@@ -8,9 +8,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
 	"github.com/gorilla/websocket"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/discovery"
 )
 
 var upgrader = websocket.Upgrader{
@@ -57,7 +57,7 @@ func (p *WebSocketProxy) Forward(w http.ResponseWriter, r *http.Request, instanc
 		slog.Error("WebSocket 升级失败", "error", err)
 		return
 	}
-	defer clientConn.Close()
+	defer func() { _ = clientConn.Close() }()
 
 	// 连接后端
 	backendURL := url.URL{
@@ -69,11 +69,11 @@ func (p *WebSocketProxy) Forward(w http.ResponseWriter, r *http.Request, instanc
 	backendConn, _, err := websocket.DefaultDialer.Dial(backendURL.String(), nil)
 	if err != nil {
 		slog.Error("WebSocket 连接后端失败", "error", err, "addr", backendURL.String())
-		clientConn.WriteMessage(websocket.CloseMessage,
+		_ = clientConn.WriteMessage(websocket.CloseMessage,
 			websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "后端服务不可用"))
 		return
 	}
-	defer backendConn.Close()
+	defer func() { _ = backendConn.Close() }()
 
 	// 双向转发
 	done := make(chan struct{})

@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/dysodeng/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
 )
 
 // Router 基于最长前缀匹配的路由器

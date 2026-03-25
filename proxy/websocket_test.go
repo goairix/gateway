@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
 	"github.com/gorilla/websocket"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/discovery"
 )
 
 // TestWebSocketProxy_BiDirectional 测试 WebSocket 双向透传功能
@@ -26,7 +26,7 @@ func TestWebSocketProxy_BiDirectional(t *testing.T) {
 			t.Logf("后端升级 WebSocket 失败: %v", err)
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 
 		// echo 服务：收到消息原样返回
 		for {
@@ -64,7 +64,7 @@ func TestWebSocketProxy_BiDirectional(t *testing.T) {
 	if err != nil {
 		t.Fatalf("客户端连接网关失败: %v", err)
 	}
-	defer clientConn.Close()
+	defer func() { _ = clientConn.Close() }()
 
 	// 发送测试消息
 	testMsg := "hello websocket"
@@ -73,7 +73,7 @@ func TestWebSocketProxy_BiDirectional(t *testing.T) {
 	}
 
 	// 设置读取超时并验证 echo 返回
-	clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	msgType, received, err := clientConn.ReadMessage()
 	if err != nil {
 		t.Fatalf("读取消息失败: %v", err)
@@ -97,13 +97,13 @@ func newEchoBackend(t *testing.T) (*httptest.Server, *discovery.ServiceInstance)
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		for {
 			msgType, msg, err := conn.ReadMessage()
 			if err != nil {
 				break
 			}
-			conn.WriteMessage(msgType, msg)
+			_ = conn.WriteMessage(msgType, msg)
 		}
 	}))
 	host, port := parseHostPort(t, backend.URL)
@@ -131,7 +131,7 @@ func TestWebSocketProxy_Heartbeat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("连接失败: %v", err)
 	}
-	defer clientConn.Close()
+	defer func() { _ = clientConn.Close() }()
 
 	// 记录收到的 ping 帧
 	pingCount := 0
@@ -188,7 +188,7 @@ func TestWebSocketProxy_MaxConnections(t *testing.T) {
 	if err != nil {
 		t.Fatalf("第一个连接失败: %v", err)
 	}
-	defer conn1.Close()
+	defer func() { _ = conn1.Close() }()
 
 	// 第二个连接应被拒绝（503）
 	_, resp, err := websocket.DefaultDialer.Dial(gatewayWsURL, nil)

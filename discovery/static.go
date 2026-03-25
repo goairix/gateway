@@ -3,7 +3,7 @@ package discovery
 import (
 	"fmt"
 
-	"github.com/dysodeng/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
 )
 
 // StaticDiscovery 基于静态配置文件的服务发现实现

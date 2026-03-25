@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
 	"github.com/golang-jwt/jwt/v5"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
 )
 
 const testJWTSecret = "test-secret-key"

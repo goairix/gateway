@@ -38,19 +38,17 @@ if [[ -n "$files" ]]; then
     if [ $? -ne 0 ]; then
         echo "Go vet failed"
         PASS=false
-        break
     fi
 
     # 检测隐患变量
     # 需要安装：go install golang.org/x/tools/go/analysis/passes/shadow/cmd/shadow
     # shellcheck disable=SC2046
     echo "Running shadow..."
-    go vet -vettool=$(which shadow)
+    go vet -vettool=$(which shadow) ./...
     # shellcheck disable=SC2181
     if [ $? != 0 ]; then
         printf "shadow error \n"
         PASS=false
-        break
     fi
 
     # 运行 golangci-lint
@@ -59,7 +57,6 @@ if [[ -n "$files" ]]; then
     if [ $? -ne 0 ]; then
         echo "Golangci-lint encountered errors (warnings are allowed)"
         PASS=false
-        break
     fi
 fi
 

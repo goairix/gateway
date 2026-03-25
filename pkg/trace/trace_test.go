@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/dysodeng/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
 )
 
 func TestInitProvider_GRPC(t *testing.T) {

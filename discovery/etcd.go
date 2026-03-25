@@ -8,9 +8,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/pkg/logger"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/pkg/logger"
 )
 
 // etcdInstance etcd 中存储的服务实例 JSON 结构

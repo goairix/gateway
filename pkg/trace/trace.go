@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/dysodeng/gateway/config"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
@@ -12,6 +11,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
 )
 
 // InitProvider 初始化 OpenTelemetry TracerProvider。

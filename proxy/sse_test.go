@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
+	"hxsyai.com/ai/doctor-platform/gateway/config"
+	"hxsyai.com/ai/doctor-platform/gateway/discovery"
 )
 
 // TestSSEProxy_Forward 测试 SSE 透明代理流式转发功能
@@ -30,7 +30,7 @@ func TestSSEProxy_Forward(t *testing.T) {
 		}
 
 		for i := 0; i < eventCount; i++ {
-			fmt.Fprintf(w, "data: hello\n\n")
+			_, _ = fmt.Fprintf(w, "data: hello\n\n")
 			flusher.Flush()
 		}
 	}))
@@ -52,7 +52,7 @@ func TestSSEProxy_Forward(t *testing.T) {
 	proxy.Forward(rec, req, instance, false, "")
 
 	resp := rec.Result()
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	// 验证 Content-Type 为 text/event-stream
 	contentType := resp.Header.Get("Content-Type")
@@ -87,7 +87,7 @@ func TestSSEProxy_RetryAndKeepalive(t *testing.T) {
 		if !ok {
 			return
 		}
-		fmt.Fprint(w, "data: event1\n\n")
+		_, _ = fmt.Fprint(w, "data: event1\n\n")
 		flusher.Flush()
 		// 等待足够时间让 keepalive 触发
 		time.Sleep(350 * time.Millisecond)
@@ -109,7 +109,7 @@ func TestSSEProxy_RetryAndKeepalive(t *testing.T) {
 	proxy.Forward(rec, req, instance, false, "")
 
 	resp := rec.Result()
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	body := rec.Body.String()
 
@@ -136,7 +136,7 @@ func TestSSEProxy_NonSSEResponse(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, `{"status":"ok"}`)
+		_, _ = fmt.Fprint(w, `{"status":"ok"}`)
 	}))
 	defer backend.Close()
 
@@ -155,7 +155,7 @@ func TestSSEProxy_NonSSEResponse(t *testing.T) {
 	proxy.Forward(rec, req, instance, false, "")
 
 	resp := rec.Result()
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	body := rec.Body.String()
 

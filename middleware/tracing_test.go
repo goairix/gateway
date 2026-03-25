@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -17,7 +18,7 @@ func setupTestTracer(t *testing.T) {
 	)
 	otel.SetTracerProvider(tp)
 	otel.SetTextMapPropagator(propagation.TraceContext{})
-	t.Cleanup(func() { tp.Shutdown(nil) })
+	t.Cleanup(func() { _ = tp.Shutdown(context.TODO()) })
 }
 
 func TestTracing_InjectsTraceID(t *testing.T) {

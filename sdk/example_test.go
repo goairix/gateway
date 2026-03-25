@@ -6,8 +6,8 @@ import (
 	"net"
 	"time"
 
-	"github.com/dysodeng/gateway/sdk"
-	"github.com/dysodeng/gateway/sdk/etcd"
+	"hxsyai.com/ai/doctor-platform/gateway/sdk"
+	"hxsyai.com/ai/doctor-platform/gateway/sdk/etcd"
 )
 
 // 基本用法：注册 + 优雅关闭
