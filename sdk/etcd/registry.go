@@ -100,14 +100,17 @@ type registeredInstance struct {
 	healthy      bool               // 当前健康状态
 }
 
-// Registry 基于 etcd 的服务注册实现
+// Registry 基于 etcd 的服务注册与发现实现
 type Registry struct {
 	client *clientv3.Client
 	opts   *options
 
-	mu        sync.Mutex
+	mu        sync.RWMutex
 	instances map[string]*registeredInstance // instanceKey -> state
 	closed    bool
+
+	discovery   map[string]*serviceDiscovery
+	discoveryWG sync.WaitGroup
 }
 
 // NewRegistry 创建 etcd 服务注册器
@@ -239,6 +242,10 @@ func (r *Registry) Deregister(ctx context.Context, instance sdk.ServiceInstance)
 func (r *Registry) Close() error {
 	r.mu.Lock()
 	r.closed = true
+	for _, d := range r.discovery {
+		d.cancel()
+	}
+	r.discovery = nil
 	instances := make(map[string]*registeredInstance, len(r.instances))
 	for k, v := range r.instances {
 		instances[k] = v
@@ -257,6 +264,7 @@ func (r *Registry) Close() error {
 		}
 	}
 
+	r.discoveryWG.Wait()
 	return r.client.Close()
 }
 
