@@ -3,7 +3,7 @@ package discovery
 import (
 	"fmt"
 
-	"github.com/dysodeng/gateway/config"
+	"github.com/goairix/gateway/config"
 )
 
 // StaticDiscovery 基于静态配置文件的服务发现实现

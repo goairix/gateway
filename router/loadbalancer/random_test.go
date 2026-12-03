@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/discovery"
 )
 
 // TestRandom_AllInstancesSelected 测试随机策略在足够多次迭代后能选中所有实例

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
+	"github.com/goairix/gateway/config"
 	"github.com/golang-jwt/jwt/v5"
 )
 

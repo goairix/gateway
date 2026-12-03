@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/dysodeng/gateway/pkg/metrics"
+	"github.com/goairix/gateway/pkg/metrics"
 )
 
 // NewMetrics 记录完成的请求及正在处理的请求/隧道数。

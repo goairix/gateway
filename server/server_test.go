@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/discovery"
 )
 
 // mockDiscovery 用于测试的静态服务发现
@@ -46,7 +46,7 @@ func TestServerRouteAndProxy(t *testing.T) {
 			Listen:          ":0",
 			ShutdownTimeout: 5 * time.Second,
 		},
-		Health: config.HealthConfig{Path: "/health"},
+		Health:  config.HealthConfig{Path: "/health"},
 		Metrics: config.MetricsConfig{Enabled: false},
 		CORS: config.CORSConfig{
 			AllowedOrigins: []string{"*"},

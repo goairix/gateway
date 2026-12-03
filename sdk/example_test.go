@@ -6,8 +6,8 @@ import (
 	"net"
 	"time"
 
-	"github.com/dysodeng/gateway/sdk"
-	"github.com/dysodeng/gateway/sdk/etcd"
+	"github.com/goairix/gateway/sdk"
+	"github.com/goairix/gateway/sdk/etcd"
 )
 
 // 基本用法：注册、发现和优雅关闭

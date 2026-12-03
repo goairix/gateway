@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/discovery"
 )
 
 // TestIPHash_SameIPSameInstance 测试相同 IP 始终选中同一实例

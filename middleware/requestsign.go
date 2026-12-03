@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
+	"github.com/goairix/gateway/config"
 )
 
 // computeHMACSHA256 计算 HMAC-SHA256 签名

@@ -123,7 +123,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
+	"github.com/goairix/gateway/config"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 

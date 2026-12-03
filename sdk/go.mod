@@ -1,4 +1,4 @@
-module github.com/dysodeng/gateway/sdk
+module github.com/goairix/gateway/sdk
 
 go 1.25.0
 

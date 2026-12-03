@@ -9,8 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/discovery"
 	"github.com/gorilla/websocket"
 )
 

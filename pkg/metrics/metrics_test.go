@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/pkg/metrics"
+	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/pkg/metrics"
 )
 
 // testCfg 返回一个用于测试的 MetricsConfig（指向不存在的 endpoint，但不影响初始化）

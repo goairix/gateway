@@ -5,7 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/dysodeng/gateway/config"
+	"github.com/goairix/gateway/config"
 )
 
 // 构造测试用 CORS 配置

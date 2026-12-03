@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dysodeng/gateway/sdk"
+	"github.com/goairix/gateway/sdk"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 

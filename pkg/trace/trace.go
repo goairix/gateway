@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/dysodeng/gateway/config"
+	"github.com/goairix/gateway/config"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"

@@ -4,7 +4,7 @@ import (
 	"net"
 	"net/http"
 
-	"github.com/dysodeng/gateway/config"
+	"github.com/goairix/gateway/config"
 )
 
 // ipFilter IP 过滤器核心逻辑

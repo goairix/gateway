@@ -473,8 +473,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/discovery"
 )
 
 // stubDiscovery 用于测试的 stub 服务发现

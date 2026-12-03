@@ -6,7 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/discovery"
 )
 
 // TestHTTPProxy_Forward 测试 HTTP 反向代理基本转发功能

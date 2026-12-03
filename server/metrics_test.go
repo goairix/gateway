@@ -17,9 +17,9 @@ import (
 	metricspb "go.opentelemetry.io/proto/otlp/metrics/v1"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
-	"github.com/dysodeng/gateway/pkg/metrics"
+	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/pkg/metrics"
 )
 
 // TestGatewayMetricsExport 验证真实网关流量经 OTLP 导出，含流式期间的活跃数和结束后的状态码。

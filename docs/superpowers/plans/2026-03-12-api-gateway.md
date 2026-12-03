@@ -733,7 +733,7 @@ package discovery
 import (
 	"testing"
 
-	"github.com/dysodeng/gateway/config"
+	"github.com/goairix/gateway/config"
 )
 
 func TestStaticDiscovery_GetInstances(t *testing.T) {
@@ -792,7 +792,7 @@ package discovery
 import (
 	"fmt"
 
-	"github.com/dysodeng/gateway/config"
+	"github.com/goairix/gateway/config"
 )
 
 type StaticDiscovery struct {
@@ -916,7 +916,7 @@ package loadbalancer
 import (
 	"net/http"
 
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/discovery"
 )
 
 type Balancer interface {
@@ -935,7 +935,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/discovery"
 )
 
 func TestRoundRobin_Select(t *testing.T) {
@@ -994,7 +994,7 @@ import (
 	"net/http"
 	"sync/atomic"
 
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/discovery"
 )
 
 type RoundRobin struct {
@@ -1063,7 +1063,7 @@ import (
 	"net/http"
 	"sync"
 
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/discovery"
 )
 
 type Weighted struct {
@@ -1116,7 +1116,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/discovery"
 )
 
 type Random struct{}
@@ -1144,7 +1144,7 @@ import (
 	"net"
 	"net/http"
 
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/discovery"
 )
 
 type IPHash struct{}
@@ -1179,7 +1179,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/discovery"
 )
 
 type LeastConn struct {
@@ -1269,7 +1269,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
+	"github.com/goairix/gateway/config"
 )
 
 func TestRouter_Match(t *testing.T) {
@@ -1341,7 +1341,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/dysodeng/gateway/config"
+	"github.com/goairix/gateway/config"
 )
 
 type Router struct {
@@ -1399,7 +1399,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/dysodeng/gateway/config"
+	"github.com/goairix/gateway/config"
 )
 
 func TestCanary_HeaderMatchWeightZero(t *testing.T) {
@@ -1477,7 +1477,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 
-	"github.com/dysodeng/gateway/config"
+	"github.com/goairix/gateway/config"
 )
 
 // ResolveCanary applies canary rules and returns the target service name.
@@ -1563,7 +1563,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/discovery"
 )
 
 func TestHTTPProxy_Forward(t *testing.T) {
@@ -1639,7 +1639,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/discovery"
 )
 
 type HTTPProxy struct{}
@@ -1776,7 +1776,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/discovery"
 	"github.com/gorilla/websocket"
 )
 
@@ -1853,7 +1853,7 @@ import (
 	"net/http"
 	"net/url"
 
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/discovery"
 	"github.com/gorilla/websocket"
 )
 
@@ -1959,7 +1959,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/discovery"
 )
 
 func TestSSEProxy_Forward(t *testing.T) {
@@ -2030,7 +2030,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/discovery"
 )
 
 type SSEProxy struct{}
@@ -2353,8 +2353,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/discovery"
 )
 
 type Dispatcher struct {
@@ -2792,12 +2792,12 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
-	"github.com/dysodeng/gateway/middleware"
-	"github.com/dysodeng/gateway/proxy"
-	"github.com/dysodeng/gateway/router"
-	"github.com/dysodeng/gateway/router/loadbalancer"
+	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/middleware"
+	"github.com/goairix/gateway/proxy"
+	"github.com/goairix/gateway/router"
+	"github.com/goairix/gateway/router/loadbalancer"
 )
 
 type Server struct {
@@ -2940,9 +2940,9 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
-	"github.com/dysodeng/gateway/server"
+	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/server"
 )
 
 func main() {

@@ -4,8 +4,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/discovery"
 )
 
 // Dispatcher 代理调度器，根据协议类型分发请求到对应的代理

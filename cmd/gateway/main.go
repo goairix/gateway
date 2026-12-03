@@ -10,12 +10,12 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
-	"github.com/dysodeng/gateway/pkg/logger"
-	"github.com/dysodeng/gateway/pkg/metrics"
-	"github.com/dysodeng/gateway/pkg/trace"
-	"github.com/dysodeng/gateway/server"
+	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/pkg/logger"
+	"github.com/goairix/gateway/pkg/metrics"
+	"github.com/goairix/gateway/pkg/trace"
+	"github.com/goairix/gateway/server"
 )
 
 // application 封装网关应用的生命周期管理

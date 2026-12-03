@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
+	"github.com/goairix/gateway/config"
 )
 
 // buildSignature 计算 HMAC-SHA256 签名，用于测试辅助

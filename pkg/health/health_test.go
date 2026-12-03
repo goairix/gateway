@@ -8,7 +8,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/dysodeng/gateway/pkg/health"
+	"github.com/goairix/gateway/pkg/health"
 )
 
 // alwaysHealthy 始终返回 nil 的健康检查器（模拟正常服务）

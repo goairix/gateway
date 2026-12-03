@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/discovery"
 )
 
 // TestSSEProxy_Forward 测试 SSE 透明代理流式转发功能

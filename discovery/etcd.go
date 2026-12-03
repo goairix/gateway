@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/pkg/logger"
+	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/pkg/logger"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 

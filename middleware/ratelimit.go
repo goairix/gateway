@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
+	"github.com/goairix/gateway/config"
 )
 
 // limiter 限流器接口，不同算法实现此接口

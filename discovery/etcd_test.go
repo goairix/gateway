@@ -5,9 +5,9 @@ import (
 	"os"
 	"testing"
 
-	"github.com/dysodeng/gateway/pkg/logger"
-	clientv3 "go.etcd.io/etcd/client/v3"
+	"github.com/goairix/gateway/pkg/logger"
 	"go.etcd.io/etcd/api/v3/mvccpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 func TestMain(m *testing.M) {
@@ -38,10 +38,10 @@ func TestEtcdDiscovery_parseKey(t *testing.T) {
 	}{
 		{"/services/user-svc/inst-1", "user-svc", "inst-1"},
 		{"/services/order-svc/10.0.0.1:8080", "order-svc", "10.0.0.1:8080"},
-		{"/services/", "", ""},          // 缺少 serviceName 和 instanceID
-		{"/services/user-svc", "", ""},  // 缺少 instanceID
-		{"/services/user-svc/", "", ""}, // instanceID 为空
-		{"/other/user-svc/inst-1", "", ""},  // 前缀不匹配
+		{"/services/", "", ""},             // 缺少 serviceName 和 instanceID
+		{"/services/user-svc", "", ""},     // 缺少 instanceID
+		{"/services/user-svc/", "", ""},    // instanceID 为空
+		{"/other/user-svc/inst-1", "", ""}, // 前缀不匹配
 	}
 
 	for _, tt := range tests {

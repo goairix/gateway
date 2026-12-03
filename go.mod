@@ -1,4 +1,4 @@
-module github.com/dysodeng/gateway
+module github.com/goairix/gateway
 
 go 1.26.11
 

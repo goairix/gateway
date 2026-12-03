@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
+	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/discovery"
 )
 
 // 所有 SSE 代理共享连接池，配置热更新重建代理时也复用已有连接。

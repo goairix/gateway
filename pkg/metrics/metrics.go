@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
+	"github.com/goairix/gateway/config"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
@@ -76,7 +76,7 @@ func InitMetrics(cfg config.MetricsConfig) (shutdown func(context.Context) error
 		)
 
 		// 获取全局 meter 实例，Scope 名称使用模块路径
-		globalMeter = globalProvider.Meter("github.com/dysodeng/gateway")
+		globalMeter = globalProvider.Meter("github.com/goairix/gateway")
 
 		// 注册 gateway_request_total 计数器
 		requestCounter, initErr = globalMeter.Int64Counter(

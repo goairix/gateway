@@ -3,7 +3,7 @@ package discovery
 import (
 	"testing"
 
-	"github.com/dysodeng/gateway/config"
+	"github.com/goairix/gateway/config"
 )
 
 func TestStaticDiscovery_GetInstances(t *testing.T) {

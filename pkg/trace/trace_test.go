@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/dysodeng/gateway/config"
+	"github.com/goairix/gateway/config"
 )
 
 func TestInitProvider_GRPC(t *testing.T) {

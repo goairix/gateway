@@ -8,13 +8,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/dysodeng/gateway/config"
-	"github.com/dysodeng/gateway/discovery"
-	"github.com/dysodeng/gateway/middleware"
-	"github.com/dysodeng/gateway/pkg/health"
-	"github.com/dysodeng/gateway/proxy"
-	"github.com/dysodeng/gateway/router"
-	"github.com/dysodeng/gateway/router/loadbalancer"
+	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/middleware"
+	"github.com/goairix/gateway/pkg/health"
+	"github.com/goairix/gateway/proxy"
+	"github.com/goairix/gateway/router"
+	"github.com/goairix/gateway/router/loadbalancer"
 )
 
 // Server 网关 HTTP 服务器

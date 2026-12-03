@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dysodeng/gateway/sdk"
+	"github.com/goairix/gateway/sdk"
 )
 
 func TestDefaultOptions(t *testing.T) {
