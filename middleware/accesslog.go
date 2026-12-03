@@ -68,7 +68,7 @@ func NewAccessLog() Middleware {
 			start := time.Now()
 			sw := &statusWriter{ResponseWriter: w, statusCode: http.StatusOK}
 			next.ServeHTTP(sw, r)
-			slog.Info("访问日志",
+			slog.InfoContext(r.Context(), "访问日志",
 				"method", r.Method,
 				"path", r.URL.Path,
 				"status", sw.statusCode,

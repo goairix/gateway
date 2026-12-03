@@ -3,106 +3,89 @@ package middleware
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/baggage"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 )
 
-func setupTestTracer(t *testing.T) {
-	t.Helper()
-	tp := sdktrace.NewTracerProvider(
-		sdktrace.WithSampler(sdktrace.AlwaysSample()),
-	)
-	otel.SetTracerProvider(tp)
-	otel.SetTextMapPropagator(propagation.TraceContext{})
-	t.Cleanup(func() { tp.Shutdown(nil) })
-}
+func TestTracing(t *testing.T) {
+	const w3cID = "abcdef1234567890abcdef1234567890"
+	const legacyID = "abcdef1111111111abcdef1111111111"
+	const w3cSpan = "00f067aa0ba902b7"
+	const legacySpan = "00f0111111111111"
+	const traceparent = "00-" + w3cID + "-" + w3cSpan + "-01"
+	const state = "vendor=value"
 
-func TestTracing_InjectsTraceID(t *testing.T) {
-	setupTestTracer(t)
+	for _, tc := range []struct {
+		name, traceparent, traceID, spanID string
+		wantID, wantParentSpan, wantState  string
+	}{
+		{name: "new trace"},
+		{name: "invalid legacy", traceID: "invalid"},
+		{name: "lone legacy ID", traceID: strings.ToUpper(legacyID), wantID: legacyID},
+		{name: "legacy pair", traceID: legacyID, spanID: legacySpan, wantID: legacyID, wantParentSpan: legacySpan},
+		{name: "invalid W3C", traceparent: "invalid", traceID: legacyID, wantID: legacyID},
+		{name: "W3C", traceparent: traceparent, wantID: w3cID, wantParentSpan: w3cSpan, wantState: state},
+		{name: "W3C precedes legacy pair", traceparent: traceparent, traceID: legacyID, spanID: legacySpan, wantID: w3cID, wantParentSpan: w3cSpan, wantState: state},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := tracetest.NewSpanRecorder()
+			tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+			defer tp.Shutdown(t.Context())
+			previous := otel.GetTracerProvider()
+			otel.SetTracerProvider(tp)
+			defer otel.SetTracerProvider(previous)
 
-	var traceID string
-	handler := NewTracing()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		traceID = r.Header.Get("X-Trace-Id")
-		w.WriteHeader(http.StatusOK)
-	}))
+			handler := NewTracing()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				sc := trace.SpanContextFromContext(r.Context())
+				forwarded := propagation.TraceContext{}.Extract(t.Context(), propagation.HeaderCarrier(r.Header))
+				parent := trace.SpanContextFromContext(forwarded)
+				if !sc.IsValid() || parent.TraceID() != sc.TraceID() || parent.SpanID() != sc.SpanID() ||
+					r.Header.Get("X-Trace-Id") != sc.TraceID().String() || r.Header.Get("X-Span-Id") != sc.SpanID().String() {
+					t.Errorf("forwarded headers %v, active span %v", r.Header, sc)
+				}
+				if got := r.Header.Get("Tracestate"); got != tc.wantState {
+					t.Errorf("tracestate = %q, want %q", got, tc.wantState)
+				}
+				if r.Header.Get("Baggage") != "tenant=demo" || baggage.FromContext(r.Context()).Member("tenant").Value() != "demo" {
+					t.Error("missing baggage")
+				}
+				r.Pattern = "/api/"
+				w.WriteHeader(http.StatusBadGateway)
+			}))
+			req := httptest.NewRequest(http.MethodGet, "/api/42", nil)
+			req.Header.Set("Traceparent", tc.traceparent)
+			req.Header.Set("Tracestate", state)
+			req.Header.Set("Baggage", "tenant=demo")
+			req.Header.Set("X-Trace-Id", tc.traceID)
+			req.Header.Set("X-Span-Id", tc.spanID)
+			handler.ServeHTTP(httptest.NewRecorder(), req)
 
-	req := httptest.NewRequest("GET", "/api/test", nil)
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-
-	if traceID == "" {
-		t.Error("期望 X-Trace-Id 被设置，但为空")
-	}
-	if len(traceID) != 32 {
-		t.Errorf("Trace ID 长度 = %d, 期望 32", len(traceID))
-	}
-}
-
-func TestTracing_PropagatesUpstreamTraceID(t *testing.T) {
-	setupTestTracer(t)
-
-	upstreamTraceID := "abcdef1234567890abcdef1234567890"
-
-	var gotTraceID string
-	handler := NewTracing()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotTraceID = r.Header.Get("X-Trace-Id")
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequest("GET", "/api/test", nil)
-	req.Header.Set("X-Trace-Id", upstreamTraceID)
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-
-	if gotTraceID != upstreamTraceID {
-		t.Errorf("Trace ID = %q, 期望接续上游 %q", gotTraceID, upstreamTraceID)
-	}
-}
-
-func TestTracing_PropagatesW3CTraceparent(t *testing.T) {
-	setupTestTracer(t)
-
-	// W3C traceparent 格式: version-traceId-spanId-flags
-	w3cTraceID := "abcdef1234567890abcdef1234567890"
-	traceparent := "00-" + w3cTraceID + "-00f067aa0ba902b7-01"
-
-	var gotTraceID string
-	handler := NewTracing()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotTraceID = r.Header.Get("X-Trace-Id")
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequest("GET", "/api/test", nil)
-	req.Header.Set("traceparent", traceparent)
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-
-	if gotTraceID != w3cTraceID {
-		t.Errorf("Trace ID = %q, 期望接续 W3C traceparent %q", gotTraceID, w3cTraceID)
-	}
-}
-
-func TestTracing_InvalidXTraceId_GeneratesNew(t *testing.T) {
-	setupTestTracer(t)
-
-	var gotTraceID string
-	handler := NewTracing()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotTraceID = r.Header.Get("X-Trace-Id")
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	req := httptest.NewRequest("GET", "/api/test", nil)
-	req.Header.Set("X-Trace-Id", "invalid-trace-id")
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-
-	if gotTraceID == "" || gotTraceID == "invalid-trace-id" {
-		t.Errorf("期望生成新的 Trace ID，但得到 %q", gotTraceID)
-	}
-	if len(gotTraceID) != 32 {
-		t.Errorf("Trace ID 长度 = %d, 期望 32", len(gotTraceID))
+			if len(rec.Ended()) != 1 {
+				t.Fatalf("recorded %d spans, want 1", len(rec.Ended()))
+			}
+			span := rec.Ended()[0]
+			if span.Name() != "GET /api/" || span.SpanKind() != trace.SpanKindServer || span.Status().Code != codes.Error {
+				t.Errorf("span name %q, kind %v, status %v", span.Name(), span.SpanKind(), span.Status())
+			}
+			if tc.wantID != "" && span.SpanContext().TraceID().String() != tc.wantID {
+				t.Errorf("trace ID = %s, want %s", span.SpanContext().TraceID(), tc.wantID)
+			}
+			parent := span.Parent()
+			if tc.wantParentSpan != "" {
+				if !parent.IsRemote() || parent.SpanID().String() != tc.wantParentSpan || parent.SpanID() == span.SpanContext().SpanID() {
+					t.Errorf("parent span = %v, gateway span = %v", parent, span.SpanContext())
+				}
+			} else if parent.HasSpanID() {
+				t.Errorf("unexpected parent span ID %s", parent.SpanID())
+			}
+		})
 	}
 }

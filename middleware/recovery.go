@@ -62,7 +62,7 @@ func NewRecovery() Middleware {
 					if err == http.ErrAbortHandler {
 						panic(err)
 					}
-					slog.Error("请求处理发生 panic",
+					slog.ErrorContext(r.Context(), "请求处理发生 panic",
 						"error", err,
 						"path", r.URL.Path,
 						"stack", string(debug.Stack()),

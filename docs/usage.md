@@ -18,10 +18,20 @@ go build -o gateway ./cmd/gateway/
 
 ## 配置说明
 
-网关通过 `gateway.yaml` 进行配置，支持两种加载方式：
+网关默认加载本地 `gateway.yaml`。使用 etcd 时，在本地 YAML 中指定引导配置，例如：
 
-1. 本地文件加载（默认）
-2. etcd 配置中心加载（通过 `.env` 中的 `CONFIG_CENTER_*` 环境变量启用）
+```yaml
+config_center:
+  type: etcd
+  etcd:
+    endpoints: ["http://127.0.0.1:2379"]
+    key: "/gateway.yaml"
+    timeout: 5s
+```
+
+共享配置库将 etcd key 中的 YAML 合并到本地配置，环境变量优先。也可在进程环境或 `.env` 中设置 `CONFIG_CENTER_TYPE`、`CONFIG_CENTER_ETCD_ENDPOINTS` 和 `CONFIG_CENTER_ETCD_KEY`。兼容旧的 `GATEWAY_CONFIG_CENTER_*` 名称，显式设置的 `CONFIG_CENTER_*` 优先。使用 etcd 用户名或密码时，请使用 HTTPS 端点。
+
+启动时 etcd 暂不可用或 key 不存在，网关使用本地配置并继续监听。有效更新会替换路由及其中间件；无效更新保留上一次配置，删除远端 key 后恢复本地配置。监听地址、服务发现连接及遥测导出设置在重启时生效。
 
 ---
 
@@ -40,7 +50,13 @@ server:
 log:
   debug: true       # 开启 debug 模式
   level: "info"     # 日志级别: debug / info / warn / error
+  otlp_enabled: false
+  exporter:
+    protocol: grpc
+    endpoint: "localhost:4317"
 ```
+
+开启 `log.otlp_enabled` 后，Zap 业务日志及 slog 访问日志会按 `log.exporter` 的设置批量发送到 Collector。带有请求上下文的日志可通过 trace ID 和 span ID 关联。
 
 ### telemetry — 链路追踪（OpenTelemetry）
 
@@ -56,7 +72,9 @@ telemetry:
     ratio: 0.1                   # ratio 模式下的采样比例
 ```
 
-支持从上游请求头接续 trace context：
+采样由 `observability/trace` 统一执行。`ratio` 接受 0 到 1（含两端），相同 trace ID 的采样决策一致。开启导出且省略采样类型时沿用网关原有的比例策略，省略比例时为 0。关闭导出时仍生成可关联的本地 trace ID。HTTP、SSE 和 WebSocket 握手均向后端传递当前网关 span 的 W3C 上下文、baggage 和兼容头。WebSocket 成功升级后，访问日志和网关指标记录状态码 101。由于升级器直接写入已接管的连接，HTTP span 的状态码可能显示为 200。
+
+上游请求头按以下规则解析：
 - 标准 W3C `traceparent` 头（优先）
 - 自定义 `X-Trace-Id` 头（fallback）
 
@@ -70,7 +88,7 @@ metrics:
     endpoint: "localhost:4317"
 ```
 
-通过 OTLP 协议推送到 OTel Collector，由 Collector 对接 Prometheus/Grafana 等后端。
+三类信号分别配置协议和地址，共用 `telemetry.service_name`（默认为 `gateway`）。协议默认使用 `grpc`，也接受 `http` 或 `http/protobuf`。原有的裸 `host:port` 地址继续使用明文；使用 TLS 时填写 `https://collector:4317` 或 `https://collector:4318`。
 
 ### health — 健康检查
 
@@ -316,7 +334,7 @@ routes:
 
 ## 配置中心（可选）
 
-通过 `.env` 文件启用 etcd 配置中心，网关启动时先从 etcd 加载完整配置：
+也可以在 `.env` 文件中指定 etcd 引导参数，让远端 YAML 覆盖本地配置中的对应项。
 
 ```env
 CONFIG_CENTER_TYPE=etcd
@@ -325,4 +343,4 @@ CONFIG_CENTER_ETCD_KEY=/gateway/config
 CONFIG_CENTER_ETCD_TIMEOUT=5s
 ```
 
-`.env` 中的环境变量可覆盖配置中心的值，优先级：`.env` > 配置中心 > 本地文件。
+已有的进程环境变量优先于 `.env`。两者都可以覆盖配置中心与本地 YAML 中对应的配置项。

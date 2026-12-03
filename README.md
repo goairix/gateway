@@ -10,17 +10,17 @@
 - **认证鉴权** — JWT、API Key、OAuth2，按路由独立配置
 - **流量治理** — 滑动窗口限流、IP 黑白名单、请求签名验证
 - **灰度发布** — 基于权重和请求头匹配的 Canary 路由
-- **可观测性** — OpenTelemetry 链路追踪 + 指标采集（OTLP 协议），结构化访问日志
+- **可观测性** — 通过 `goairix/observability` 独立上报追踪、指标和日志，支持 OTLP/gRPC 与 OTLP/HTTP
 - **熔断重试** — 内置熔断器与可配置重试策略
-- **配置中心** — 支持 etcd 远程配置，`.env` 环境变量覆盖
+- **配置中心** — 通过 `goairix/config` 加载本地 YAML、合并 etcd 配置并监听路由更新
 
 ## 架构
 
 ```
 Client → Gateway → [中间件链] → 负载均衡 → 后端服务
-                     ├── Recovery
-                     ├── AccessLog
                      ├── Tracing
+                     ├── AccessLog
+                     ├── Recovery
                      ├── CORS
                      ├── IP Filter
                      ├── Rate Limit
@@ -33,7 +33,7 @@ Client → Gateway → [中间件链] → 负载均衡 → 后端服务
 
 ### 环境要求
 
-- Go 1.24+
+- Go 1.26.11 或更高版本
 
 ### 编译运行
 
@@ -81,7 +81,8 @@ routes:
 ├── discovery/         # 服务发现（static/etcd）
 └── pkg/               # 公共包
     ├── logger/        # 结构化日志（zap）
-    ├── trace/         # OpenTelemetry 链路追踪
+    ├── telemetry/     # 组装追踪、指标和日志的 Runtime
+    ├── trace/         # 将网关配置传给共享追踪组件
     ├── metrics/       # OpenTelemetry 指标采集
     └── health/        # 健康检查
 ```

@@ -1,72 +1,42 @@
 package trace
 
 import (
+	"cmp"
 	"context"
-	"fmt"
 
 	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/pkg/telemetry/otlp"
+	"github.com/goairix/observability"
+	sharedtrace "github.com/goairix/observability/trace"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
-	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/propagation"
-	"go.opentelemetry.io/otel/sdk/resource"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
+	oteltrace "go.opentelemetry.io/otel/trace"
 )
 
-// InitProvider 初始化 OpenTelemetry TracerProvider。
-// 根据配置选择 gRPC 或 HTTP 协议的 OTLP exporter。
-// 返回的 shutdown 函数应在程序退出时调用以刷新剩余 span。
-func InitProvider(cfg config.TelemetryConfig) (shutdown func(context.Context) error, err error) {
-	ctx := context.Background()
+// Signal translates the gateway defaults into the shared trace configuration.
+func Signal(cfg config.TelemetryConfig) observability.Signal {
+	protocol, endpoint := otlp.Transport(cfg.Exporter)
+	sampler := sharedtrace.SamplerConfig{Type: cfg.Sampler.Type, Ratio: cfg.Sampler.Ratio}
+	if cfg.Enabled && sampler.Type == "" {
+		// Existing gateways with export enabled default to the configured ratio (zero if omitted).
+		sampler.Type = "ratio"
+	}
+	return sharedtrace.New(sharedtrace.Config{Enabled: cfg.Enabled, Endpoint: endpoint, Protocol: protocol, Sampler: sampler})
+}
 
-	res, err := resource.New(ctx,
-		resource.WithAttributes(
-			semconv.ServiceNameKey.String(cfg.ServiceName),
-		),
-	)
+// Install supplies the provider and W3C propagation to gateway instrumentation.
+func Install(p oteltrace.TracerProvider) {
+	otel.SetTracerProvider(p)
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
+}
+
+// InitProvider starts tracing independently for existing callers.
+func InitProvider(cfg config.TelemetryConfig) (func(context.Context) error, error) {
+	cfg.Enabled = true
+	rt, err := observability.New(context.Background(), observability.Service{Name: cmp.Or(cfg.ServiceName, "gateway")}, Signal(cfg))
 	if err != nil {
-		return nil, fmt.Errorf("创建 OTel 资源失败: %w", err)
+		return nil, err
 	}
-
-	var exporter sdktrace.SpanExporter
-	switch cfg.Exporter.Protocol {
-	case "http":
-		exporter, err = otlptracehttp.New(ctx,
-			otlptracehttp.WithEndpoint(cfg.Exporter.Endpoint),
-			otlptracehttp.WithInsecure(),
-		)
-	default: // "grpc" 或默认协议
-		exporter, err = otlptracegrpc.New(ctx,
-			otlptracegrpc.WithEndpoint(cfg.Exporter.Endpoint),
-			otlptracegrpc.WithInsecure(),
-		)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("创建 OTel exporter 失败: %w", err)
-	}
-
-	// 配置采样器
-	var sampler sdktrace.Sampler
-	switch cfg.Sampler.Type {
-	case "always":
-		sampler = sdktrace.AlwaysSample()
-	case "never":
-		sampler = sdktrace.NeverSample()
-	default: // "ratio" 按比例采样
-		sampler = sdktrace.TraceIDRatioBased(cfg.Sampler.Ratio)
-	}
-
-	tp := sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(exporter),
-		sdktrace.WithResource(res),
-		sdktrace.WithSampler(sampler),
-	)
-
-	otel.SetTracerProvider(tp)
-
-	// 注册 W3C TraceContext 传播器，支持从上游请求头提取/注入 trace context
-	otel.SetTextMapPropagator(propagation.TraceContext{})
-
-	return tp.Shutdown, nil
+	Install(rt.TracerProvider)
+	return rt.Shutdown, nil
 }

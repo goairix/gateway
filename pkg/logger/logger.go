@@ -2,6 +2,7 @@ package logger
 
 import (
 	"context"
+	"sync/atomic"
 
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
@@ -10,7 +11,9 @@ import (
 )
 
 type logger struct {
-	_logger *zap.Logger
+	raw    *zap.Logger
+	caller *zap.Logger
+	export bool
 }
 
 type Field struct {
@@ -28,78 +31,88 @@ func AddField(key string, value interface{}) Field {
 }
 
 func ZapLogger() *zap.Logger {
-	return _logger._logger
+	return current.Load().raw
 }
 
-var _logger *logger
+var current atomic.Pointer[logger]
 
 // InitLogger 初始化日志
 func InitLogger(debug bool) {
-	newZapLogger(debug)
-	_logger = &logger{_logger: _zapLogger}
+	level := zapcore.InfoLevel
+	if debug {
+		level = zapcore.DebugLevel
+	}
+	l, _, err := newZapLogger(debug, level, nil)
+	if err != nil {
+		panic(err)
+	}
+	current.Store(l)
 }
 
 func (l *logger) log(ctx context.Context, level zapcore.Level, message string, fields ...Field) {
-	fields = append(
-		fields,
-		l.trace(ctx)...,
-	)
-
-	zipFields := make([]zap.Field, 0, len(fields))
+	check := l.caller.Check(level, message)
+	if check == nil {
+		return
+	}
+	zapFields := make([]zap.Field, 0, len(fields)+3)
 	for _, field := range fields {
 		if field.Key == "error_field" {
-			zipFields = append(zipFields, zap.Error(field.Value.(error)))
+			zapFields = append(zapFields, zap.Error(field.Value.(error)))
 		} else {
-			zipFields = append(zipFields, zap.Any(field.Key, field.Value))
+			zapFields = append(zapFields, zap.Any(field.Key, field.Value))
 		}
 	}
 
-	check := l._logger.Check(level, message)
-	check.Write(zipFields...)
+	zapFields = appendTrace(ctx, zapFields)
+	if l.export {
+		// otelzap reads the context, while local encoders skip this field.
+		zapFields = append(zapFields, zap.Field{Type: zapcore.SkipType, Interface: ctx})
+	}
+	check.Write(zapFields...)
 }
 
-func (l *logger) trace(ctx context.Context) []Field {
+func appendTrace(ctx context.Context, fields []zap.Field) []zap.Field {
 	span := trace.SpanFromContext(ctx)
-	var fields []Field
-	if span.SpanContext().HasTraceID() {
-		fields = append(fields, Field{Key: "trace_id", Value: span.SpanContext().TraceID().String()})
+	sc := span.SpanContext()
+	if sc.HasTraceID() {
+		fields = append(fields, zap.String("trace_id", sc.TraceID().String()))
 	}
-	if span.SpanContext().HasSpanID() {
-		fields = append(fields, Field{Key: "span_id", Value: span.SpanContext().SpanID().String()})
+	if sc.HasSpanID() {
+		fields = append(fields, zap.String("span_id", sc.SpanID().String()))
 	}
 	if spanIns, ok := span.(sdktrace.ReadWriteSpan); ok {
-		fields = append(fields, Field{Key: "span_name", Value: spanIns.Name()})
-		if spanIns.Parent().HasSpanID() {
-			fields = append(fields, Field{Key: "parent_span_id", Value: spanIns.Parent().SpanID().String()})
+		fields = append(fields, zap.String("span_name", spanIns.Name()))
+		if parent := spanIns.Parent(); parent.HasSpanID() {
+			fields = append(fields, zap.String("parent_span_id", parent.SpanID().String()))
 		}
 	}
 	return fields
 }
 
 func Debug(ctx context.Context, message string, fields ...Field) {
-	_logger.log(ctx, zapcore.DebugLevel, message, fields...)
+	current.Load().log(ctx, zapcore.DebugLevel, message, fields...)
 }
 
 func Info(ctx context.Context, message string, fields ...Field) {
-	_logger.log(ctx, zapcore.InfoLevel, message, fields...)
+	current.Load().log(ctx, zapcore.InfoLevel, message, fields...)
 }
 
 func Warn(ctx context.Context, message string, fields ...Field) {
-	_logger.log(ctx, zapcore.WarnLevel, message, fields...)
+	current.Load().log(ctx, zapcore.WarnLevel, message, fields...)
 }
 
 func Error(ctx context.Context, message string, fields ...Field) {
-	_logger.log(ctx, zapcore.ErrorLevel, message, fields...)
+	current.Load().log(ctx, zapcore.ErrorLevel, message, fields...)
 }
 
 func Fatal(ctx context.Context, message string, fields ...Field) {
-	_logger.log(ctx, zapcore.FatalLevel, message, fields...)
+	current.Load().log(ctx, zapcore.FatalLevel, message, fields...)
 }
 
 func Panic(ctx context.Context, message string, fields ...Field) {
-	_logger.log(ctx, zapcore.PanicLevel, message, fields...)
+	current.Load().log(ctx, zapcore.PanicLevel, message, fields...)
 }
 
 func WithOptions(opts ...zap.Option) *zap.Logger {
-	return _logger._logger.WithOptions(opts...)
+	return current.Load().raw.WithOptions(opts...)
 }

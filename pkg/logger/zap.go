@@ -1,13 +1,14 @@
 package logger
 
 import (
-	"fmt"
+	"context"
 	"io"
 	"os"
-	"runtime"
 	"time"
 
 	rotateLogs "github.com/lestrrat-go/file-rotatelogs"
+	"go.opentelemetry.io/contrib/bridges/otelzap"
+	otellog "go.opentelemetry.io/otel/log"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
@@ -16,23 +17,14 @@ import (
 
 const logFileExt = ".log"
 
-var _zapLogger *zap.Logger
-
-func newZapLogger(debug bool) {
+func newZapLogger(debug bool, level zapcore.Level, provider otellog.LoggerProvider) (*logger, io.Closer, error) {
 	zapEncoderConfig := zapcore.EncoderConfig{
-		MessageKey:  "msg",                       // 结构化（json）输出：msg的key
-		LevelKey:    "level",                     // 结构化（json）输出：日志级别的key（INFO，WARN，ERROR等）
-		TimeKey:     "ts",                        // 结构化（json）输出：时间的key（INFO，WARN，ERROR等）
-		CallerKey:   "file",                      // 结构化（json）输出：打印日志的文件对应的Key
-		EncodeLevel: zapcore.CapitalLevelEncoder, // 将日志级别转换成大写（INFO，WARN，ERROR等）
-		EncodeCaller: func(caller zapcore.EntryCaller, encoder zapcore.PrimitiveArrayEncoder) { // 采用文件相对路径编码输出
-			_, file, line, ok := runtime.Caller(6)
-			if !ok {
-				encoder.AppendString(caller.TrimmedPath())
-				return
-			}
-			encoder.AppendString(fmt.Sprintf("%s:%d", file, line))
-		},
+		MessageKey:   "msg",                       // 结构化（json）输出：msg的key
+		LevelKey:     "level",                     // 结构化（json）输出：日志级别的key（INFO，WARN，ERROR等）
+		TimeKey:      "ts",                        // 结构化（json）输出：时间的key（INFO，WARN，ERROR等）
+		CallerKey:    "file",                      // 结构化（json）输出：打印日志的文件对应的Key
+		EncodeLevel:  zapcore.CapitalLevelEncoder, // 将日志级别转换成大写（INFO，WARN，ERROR等）
+		EncodeCaller: zapcore.FullCallerEncoder,
 		EncodeTime: func(t time.Time, enc zapcore.PrimitiveArrayEncoder) { // 输出的时间格式
 			enc.AppendString(t.Format(time.DateTime))
 		},
@@ -43,31 +35,35 @@ func newZapLogger(debug bool) {
 
 	fileWriter, err := logFileWriter()
 	if err != nil {
-		panic(err)
+		return nil, nil, err
 	}
-
-	var cores []zapcore.Core
+	output := zapcore.AddSync(fileWriter)
 	if debug {
-		cores = append(cores, zapcore.NewCore(
-			zapcore.NewJSONEncoder(zapEncoderConfig),
-			zapcore.NewMultiWriteSyncer(zapcore.AddSync(os.Stdout), zapcore.AddSync(fileWriter)),
-			zapcore.DebugLevel,
-		))
-	} else {
-		cores = append(cores, zapcore.NewCore(
-			zapcore.NewJSONEncoder(zapEncoderConfig),
-			zapcore.NewMultiWriteSyncer(zapcore.AddSync(fileWriter)),
-			zapcore.InfoLevel,
-		))
+		output = zapcore.NewMultiWriteSyncer(zapcore.AddSync(os.Stdout), output)
 	}
-
-	// 实现多个输出
-	core := zapcore.NewTee(cores...)
-
-	_zapLogger = zap.New(core, zap.AddCaller(), zap.AddStacktrace(zap.WarnLevel))
+	core := zapcore.NewCore(zapcore.NewJSONEncoder(zapEncoderConfig), output, level)
+	opts := []zap.Option{zap.AddCaller(), zap.AddStacktrace(zap.WarnLevel)}
+	if provider != nil {
+		remote := otelzap.NewCore(scope, otelzap.WithLoggerProvider(provider))
+		core = zapcore.NewTee(core, remote)
+		opts = append(opts, zap.IncreaseLevel(level))
+	}
+	if flusher, ok := provider.(interface{ ForceFlush(context.Context) error }); ok {
+		// Fatal exits and an unrecovered panic skips the provider's shutdown.
+		opts = append(opts, zap.Hooks(func(entry zapcore.Entry) error {
+			if entry.Level < zapcore.PanicLevel {
+				return nil
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			return flusher.ForceFlush(ctx)
+		}))
+	}
+	raw := zap.New(core, opts...)
+	return &logger{raw: raw, caller: raw.WithOptions(zap.AddCallerSkip(2)), export: provider != nil}, fileWriter, nil
 }
 
-func logFileWriter() (io.Writer, error) {
+func logFileWriter() (io.WriteCloser, error) {
 	filename := config.LogPath + "/gateway"
 	return rotateLogs.New(
 		filename+".%Y-%m-%d"+logFileExt,

@@ -79,7 +79,6 @@ func (s *Server) Reload(newCfg *config.Config) {
 
 	h := s.buildHandler(newCfg)
 	s.handler.Store(h)
-	s.cfg = newCfg
 	slog.Info("配置热更新完成", "routes", len(newCfg.Routes))
 }
 
@@ -97,6 +96,8 @@ func (s *Server) buildHandler(cfg *config.Config) http.Handler {
 			http.NotFound(w, req)
 			return
 		}
+
+		req.Pattern = route.Prefix
 
 		// 灰度决策
 		serviceName := router.ResolveCanary(route.Canary, route.Service, req)
@@ -137,10 +138,10 @@ func (s *Server) buildHandler(cfg *config.Config) http.Handler {
 
 	// 构建前置中间件链
 	preRoute := middleware.Chain(
-		middleware.NewRecovery(),
-		middleware.NewAccessLog(),
-		middleware.NewCORS(cfg.CORS),
 		middleware.NewTracing(),
+		middleware.NewAccessLog(),
+		middleware.NewRecovery(),
+		middleware.NewCORS(cfg.CORS),
 		middleware.NewGlobalIPFilter(cfg.IPFilter),
 	)
 
@@ -149,7 +150,7 @@ func (s *Server) buildHandler(cfg *config.Config) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(s.healthPath, health.Handler(checkers...))
 	var handler http.Handler = preRoute(coreHandler)
-	if cfg.Metrics.Enabled {
+	if s.cfg.Metrics.Enabled {
 		handler = middleware.NewMetrics(func(req *http.Request) (string, string) {
 			route, matched := r.Match(req)
 			if !matched {

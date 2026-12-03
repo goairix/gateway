@@ -2,6 +2,13 @@
 # 网关配置文件
 # ============================================================
 
+# 配置中心可选。不配置时读取此文件；使用 etcd 时在此指定 config_center 或设置 CONFIG_CENTER_*。
+# config_center:
+#   type: etcd
+#   etcd:
+#     endpoints: ["http://127.0.0.1:2379"]
+#     key: "/gateway.yaml"
+
 # 服务器配置
 server:
   listen: ":8080"                    # 监听地址
@@ -12,6 +19,10 @@ server:
 log:
   debug: true                        # 是否开启 debug 模式
   level: "info"                      # 日志级别: debug, info, warn, error
+  otlp_enabled: false                # 同时向 Collector 上报网关日志
+  exporter:
+    protocol: "grpc"
+    endpoint: "localhost:4317"
 
 # OpenTelemetry 链路追踪
 telemetry:

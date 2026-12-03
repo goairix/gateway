@@ -3,6 +3,8 @@ package config
 import (
 	"strings"
 	"time"
+
+	etcdsource "github.com/goairix/config/source/etcd"
 )
 
 const (
@@ -30,18 +32,12 @@ type Config struct {
 
 // ConfigCenterConfig 配置中心配置
 type ConfigCenterConfig struct {
-	Type string            `mapstructure:"type"` // "etcd" / "nacos" / "consul"
+	Type string            `mapstructure:"type"` // "static" / "etcd"
 	Etcd *EtcdSourceConfig `mapstructure:"etcd,omitempty"`
 }
 
 // EtcdSourceConfig etcd配置中心连接配置
-type EtcdSourceConfig struct {
-	Endpoints []string      `mapstructure:"endpoints"`
-	Key       string        `mapstructure:"key"` // 存储完整配置的 key，如 "/gateway/config"
-	Timeout   time.Duration `mapstructure:"timeout"`
-	Username  string        `mapstructure:"username"`
-	Password  string        `mapstructure:"password"`
-}
+type EtcdSourceConfig = etcdsource.Config
 
 // ServerConfig HTTP服务器配置
 type ServerConfig struct {
@@ -55,8 +51,10 @@ type ServerConfig struct {
 
 // LogConfig 日志配置
 type LogConfig struct {
-	Debug bool   `mapstructure:"debug"`
-	Level string `mapstructure:"level"`
+	Debug       bool           `mapstructure:"debug"`
+	Level       string         `mapstructure:"level"`
+	OTLPEnabled bool           `mapstructure:"otlp_enabled"`
+	Exporter    ExporterConfig `mapstructure:"exporter"`
 }
 
 // LogFileConfig 日志文件配置
