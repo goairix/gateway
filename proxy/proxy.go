@@ -26,17 +26,25 @@ func NewDispatcher() *Dispatcher {
 
 // Forward 根据请求类型分发到对应的代理处理
 func (d *Dispatcher) Forward(w http.ResponseWriter, r *http.Request, route *config.RouteConfig, instance *discovery.ServiceInstance) {
+	switch RequestProtocol(r, route.Type) {
+	case "ws":
+		d.wsProxy.forward(w, r, instance, route.StripPrefix, route.Prefix)
+	case "sse":
+		d.sseProxy.forward(w, r, instance, route.StripPrefix, route.Prefix, route.SSE)
+	default:
+		d.httpProxy.Forward(w, r, instance, route.StripPrefix, route.Prefix)
+	}
+}
+
+// RequestProtocol 返回实际转发协议，供调度器和监控统一使用。
+func RequestProtocol(r *http.Request, routeType string) string {
 	if isWebSocketRequest(r) {
-		d.wsProxy.Forward(w, r, instance)
-		return
+		return "ws"
 	}
-
-	if route.Type == "sse" {
-		d.sseProxy.Forward(w, r, instance, route.StripPrefix, route.Prefix)
-		return
+	if routeType == "sse" {
+		return "sse"
 	}
-
-	d.httpProxy.Forward(w, r, instance, route.StripPrefix, route.Prefix)
+	return "http"
 }
 
 // isWebSocketRequest 检查是否为 WebSocket 升级请求。

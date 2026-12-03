@@ -148,7 +148,17 @@ func (s *Server) buildHandler(cfg *config.Config) http.Handler {
 	checkers := buildHealthCheckers(cfg, disc)
 	mux := http.NewServeMux()
 	mux.HandleFunc(s.healthPath, health.Handler(checkers...))
-	mux.Handle("/", preRoute(coreHandler))
+	var handler http.Handler = preRoute(coreHandler)
+	if cfg.Metrics.Enabled {
+		handler = middleware.NewMetrics(func(req *http.Request) (string, string) {
+			route, matched := r.Match(req)
+			if !matched {
+				return "unmatched", "http"
+			}
+			return route.Prefix, proxy.RequestProtocol(req, route.Type)
+		})(handler)
+	}
+	mux.Handle("/", handler)
 	return mux
 }
 

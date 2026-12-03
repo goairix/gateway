@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -40,6 +41,10 @@ func (p *WebSocketProxy) Configure(cfg *config.WebSocketConfig) {
 
 // Forward 在客户端和后端之间建立 WebSocket 双向透传
 func (p *WebSocketProxy) Forward(w http.ResponseWriter, r *http.Request, instance *discovery.ServiceInstance) {
+	p.forward(w, r, instance, false, "")
+}
+
+func (p *WebSocketProxy) forward(w http.ResponseWriter, r *http.Request, instance *discovery.ServiceInstance, stripPrefix bool, prefix string) {
 	// 连接数限制检查
 	if p.maxConns > 0 {
 		current := p.activeConns.Add(1)
@@ -57,23 +62,44 @@ func (p *WebSocketProxy) Forward(w http.ResponseWriter, r *http.Request, instanc
 		slog.Error("WebSocket 升级失败", "error", err)
 		return
 	}
-	defer clientConn.Close()
+	defer func() { _ = clientConn.Close() }()
 
-	// 连接后端
+	// 连接后端：保留原始查询串，并按需裁剪路径前缀
+	backendPath := r.URL.Path
+	if stripPrefix && prefix != "" {
+		backendPath = strings.TrimPrefix(backendPath, prefix)
+		if backendPath == "" || backendPath[0] != '/' {
+			backendPath = "/" + backendPath
+		}
+	}
 	backendURL := url.URL{
-		Scheme: "ws",
-		Host:   instance.Addr(),
-		Path:   r.URL.Path,
+		Scheme:   "ws",
+		Host:     instance.Addr(),
+		Path:     backendPath,
+		RawQuery: r.URL.RawQuery,
+	}
+	if backendPath == r.URL.Path {
+		// 路径未裁剪时保留原始编码，避免校验文件名被重新编码。
+		backendURL.RawPath = r.URL.RawPath
 	}
 
-	backendConn, _, err := websocket.DefaultDialer.Dial(backendURL.String(), nil)
+	// 透传客户端请求头（剔除 WebSocket 握手相关的逐跳头，由 Dialer 自行生成）
+	backendConn, resp, err := websocket.DefaultDialer.Dial(backendURL.String(), filterWebSocketHeaders(r.Header))
 	if err != nil {
-		slog.Error("WebSocket 连接后端失败", "error", err, "addr", backendURL.String())
-		clientConn.WriteMessage(websocket.CloseMessage,
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		slog.Error("WebSocket 连接后端失败",
+			"error", err,
+			"addr", instance.Addr(),
+			"backend_status", status,
+		)
+		_ = clientConn.WriteMessage(websocket.CloseMessage,
 			websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "后端服务不可用"))
 		return
 	}
-	defer backendConn.Close()
+	defer func() { _ = backendConn.Close() }()
 
 	// 双向转发
 	done := make(chan struct{})
@@ -90,7 +116,7 @@ func (p *WebSocketProxy) Forward(w http.ResponseWriter, r *http.Request, instanc
 			for {
 				select {
 				case <-ticker.C:
-					if err = clientConn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)); err != nil {
+					if err := clientConn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)); err != nil {
 						return
 					}
 				case <-done:
@@ -109,6 +135,25 @@ func (p *WebSocketProxy) Forward(w http.ResponseWriter, r *http.Request, instanc
 	// 客户端 → 后端
 	relay(clientConn, backendConn)
 	<-done
+}
+
+// filterWebSocketHeaders 复制客户端请求头用于后端握手，
+// 剔除由 Dialer 自行生成的 WebSocket 握手头和逐跳头，避免重复导致握手失败
+func filterWebSocketHeaders(src http.Header) http.Header {
+	dst := src.Clone()
+	for _, value := range src.Values("Connection") {
+		for _, name := range strings.Split(value, ",") {
+			dst.Del(strings.TrimSpace(name))
+		}
+	}
+	for _, name := range []string{
+		"Connection", "Upgrade", "Keep-Alive", "Proxy-Connection", "Proxy-Authenticate",
+		"Proxy-Authorization", "TE", "Trailer", "Transfer-Encoding",
+		"Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Extensions", "Sec-WebSocket-Protocol",
+	} {
+		dst.Del(name)
+	}
+	return dst
 }
 
 // relay 在两个 WebSocket 连接之间转发消息

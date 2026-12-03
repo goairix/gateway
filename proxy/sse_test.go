@@ -175,3 +175,21 @@ func TestSSEProxy_NonSSEResponse(t *testing.T) {
 		t.Errorf("期望响应体为 %q，实际得到 %q", expected, body)
 	}
 }
+
+func TestKeepaliveWaitsForCompleteEvent(t *testing.T) {
+	rec := httptest.NewRecorder()
+	sw := &syncResponseWriter{ResponseWriter: rec, trackBoundary: true, lineEnds: 2}
+	for _, part := range []string{"data: split", " event\r", "\n"} {
+		_, _ = sw.Write([]byte(part))
+		if err := sw.writeKeepalive(0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _ = sw.Write([]byte("\r\n"))
+	if err := sw.writeKeepalive(0); err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.Body.String(); got != "data: split event\r\n\r\n: keepalive\n\n" {
+		t.Fatalf("心跳破坏了分段事件: %q", got)
+	}
+}

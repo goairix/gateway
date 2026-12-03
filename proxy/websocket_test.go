@@ -199,3 +199,82 @@ func TestWebSocketProxy_MaxConnections(t *testing.T) {
 		t.Errorf("期望状态码 503，实际 %d", resp.StatusCode)
 	}
 }
+
+// TestWebSocketProxy_ForwardsQueryAndHeaders 验证代理向后端发起握手时，
+// 透传了原始请求的查询串和请求头（鉴权头等），否则后端会拒绝握手返回 bad handshake
+func TestWebSocketProxy_ForwardsQueryAndHeaders(t *testing.T) {
+	backendUpgrader := websocket.Upgrader{
+		CheckOrigin: func(r *http.Request) bool { return true },
+	}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 后端要求带 token 查询参数和 Authorization 头，否则拒绝握手
+		if r.URL.Path != "/ws" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("token") != "abc123" {
+			http.Error(w, "缺少 token", http.StatusBadRequest)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer xyz" {
+			http.Error(w, "缺少鉴权", http.StatusUnauthorized)
+			return
+		}
+		conn, err := backendUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		for {
+			msgType, msg, err := conn.ReadMessage()
+			if err != nil {
+				break
+			}
+			_ = conn.WriteMessage(msgType, msg)
+		}
+	}))
+	defer backend.Close()
+
+	host, port := parseHostPort(t, backend.URL)
+	instance := &discovery.ServiceInstance{Host: host, Port: port}
+
+	d := NewDispatcher()
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		d.Forward(w, r, &config.RouteConfig{Prefix: "/gateway", StripPrefix: true}, instance)
+	}))
+	defer gateway.Close()
+
+	gatewayWsURL := "ws" + strings.TrimPrefix(gateway.URL, "http") + "/gateway/ws?token=abc123"
+
+	header := http.Header{}
+	header.Set("Authorization", "Bearer xyz")
+	clientConn, _, err := websocket.DefaultDialer.Dial(gatewayWsURL, header)
+	if err != nil {
+		t.Fatalf("客户端连接网关失败（query/header 未透传）: %v", err)
+	}
+	defer func() { _ = clientConn.Close() }()
+
+	testMsg := "ping"
+	if err := clientConn.WriteMessage(websocket.TextMessage, []byte(testMsg)); err != nil {
+		t.Fatalf("发送消息失败: %v", err)
+	}
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, received, err := clientConn.ReadMessage()
+	if err != nil {
+		t.Fatalf("读取消息失败: %v", err)
+	}
+	if string(received) != testMsg {
+		t.Errorf("期望收到 %q，实际 %q", testMsg, string(received))
+	}
+}
+
+func TestFilterWebSocketHeaders(t *testing.T) {
+	src := http.Header{}
+	src.Add("Connection", "Upgrade, X-Local")
+	src.Add("X-Local", "hop")
+	src.Add("Authorization", "Bearer test")
+	dst := filterWebSocketHeaders(src)
+	if dst.Get("X-Local") != "" || dst.Get("Connection") != "" || dst.Get("Authorization") != "Bearer test" || src.Get("X-Local") != "hop" {
+		t.Fatal("后端握手必须过滤逐跳请求头并保留原请求")
+	}
+}

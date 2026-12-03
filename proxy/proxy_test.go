@@ -14,6 +14,28 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+func TestRequestProtocol(t *testing.T) {
+	for _, tc := range []struct {
+		name, routeType, connection, upgrade, want string
+	}{
+		{"http", "http", "", "", "http"},
+		{"sse", "sse", "", "", "sse"},
+		{"websocket_route_without_upgrade", "websocket", "", "", "http"},
+		{"upgrade_without_connection", "http", "", "websocket", "http"},
+		{"sse_upgrade_without_connection", "sse", "", "websocket", "sse"},
+		{"websocket", "http", "keep-alive, Upgrade", "websocket", "ws"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/test", nil)
+			req.Header.Set("Connection", tc.connection)
+			req.Header.Set("Upgrade", tc.upgrade)
+			if got := RequestProtocol(req, tc.routeType); got != tc.want {
+				t.Fatalf("协议=%s，期望 %s", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestDispatcher_HTTP 测试普通 GET 请求被调度到 HTTP 代理
 func TestDispatcher_HTTP(t *testing.T) {
 	// 创建模拟后端 HTTP 服务器
@@ -193,6 +215,7 @@ func TestDispatcher_SSE(t *testing.T) {
 	// 路由类型为 sse，应调度到 SSE 代理
 	route := &config.RouteConfig{
 		Type:        "sse",
+		SSE:         &config.SSEConfig{Retry: 4500},
 		StripPrefix: false,
 		Prefix:      "",
 	}
@@ -210,6 +233,10 @@ func TestDispatcher_SSE(t *testing.T) {
 	contentType := resp.Header.Get("Content-Type")
 	if !strings.Contains(contentType, "text/event-stream") {
 		t.Errorf("期望 Content-Type 包含 text/event-stream，实际得到 %q", contentType)
+	}
+
+	if !strings.HasPrefix(rec.Body.String(), "retry: 4500\n\n") {
+		t.Fatal("路由 retry 未生效")
 	}
 
 	// 验证收到 SSE 事件数据
