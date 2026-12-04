@@ -94,6 +94,7 @@ func TestGatewayMetricsExport(t *testing.T) {
 	cfg := &config.Config{
 		Metrics: config.MetricsConfig{Enabled: true},
 		Health:  config.HealthConfig{Path: "/health"},
+		CORS:    config.CORSConfig{AllowedOrigins: []string{"*"}},
 		Routes: []config.RouteConfig{
 			{Name: "metric-stream", Prefix: "/observability-test/", Service: "backend", Type: "sse", LoadBalancer: "round_robin"},
 			{Name: "metric-unavailable", Prefix: "/unavailable/", Service: "missing", Type: "http", LoadBalancer: "round_robin"},
@@ -136,6 +137,19 @@ func TestGatewayMetricsExport(t *testing.T) {
 			t.Fatalf("%s 状态码错误: %d", path, resp.StatusCode)
 		}
 	}
+	preflight, err := http.NewRequest("OPTIONS", gateway.URL+"/unavailable/check", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preflight.Header.Set("Origin", "https://example.com")
+	preflightResponse, err := client.Do(preflight)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preflightResponse.Body.Close()
+	if preflightResponse.StatusCode != 204 {
+		t.Fatal(preflightResponse.StatusCode)
+	}
 	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gateway.URL, "http")+"/monitoring-ws/test", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -144,7 +158,7 @@ func TestGatewayMetricsExport(t *testing.T) {
 	_, _, _ = ws.ReadMessage()
 	_ = ws.Close()
 	packet := waitForMetricPacket(t, packets, func(packet *collector.ExportMetricsServiceRequest) bool {
-		return exportedSum(packet, "gateway_request_total", map[string]string{"route": "/observability-test/", "status_code": "200"}) == 1 &&
+		return exportedSum(packet, "gateway_request_total", map[string]string{"route": "/unavailable/", "status_code": "204", "method": "OPTIONS"}) == 1 && exportedSum(packet, "gateway_request_total", map[string]string{"route": "/observability-test/", "status_code": "200"}) == 1 &&
 			exportedSum(packet, "gateway_request_total", map[string]string{"route": "/unavailable/", "status_code": "503"}) == 1 &&
 			exportedSum(packet, "gateway_request_total", map[string]string{"route": "unmatched", "status_code": "404"}) == 1 &&
 			exportedSum(packet, "gateway_request_total", map[string]string{"route": "/monitoring-ws/", "status_code": "101"}) == 1 &&
@@ -167,8 +181,8 @@ func TestGatewayMetricsExport(t *testing.T) {
 			}
 		}
 	}
-	if durationCount != 4 {
-		t.Fatalf("4 次请求应各记录一次耗时，实际 %d", durationCount)
+	if durationCount != 5 {
+		t.Fatalf("5 次请求应各记录一次耗时，实际 %d", durationCount)
 	}
 }
 

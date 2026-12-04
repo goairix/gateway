@@ -20,6 +20,7 @@ import (
 var frontend embed.FS
 
 type Console struct {
+	cache              *stateCache
 	Store              *Store
 	Environment, Token string
 	Identity           *Identity
@@ -38,6 +39,7 @@ func fail(w http.ResponseWriter, status int, message string) {
 }
 
 func (c Console) Handler() http.Handler {
+	c.cache = &stateCache{}
 	mux := http.NewServeMux()
 	dist, err := fs.Sub(frontend, "web/dist")
 	if err != nil {
@@ -66,8 +68,18 @@ func (c Console) Handler() http.Handler {
 }
 
 func (c Console) state(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
-	defer cancel()
+	data, err := c.cache.read(r.Context(), c.loadState)
+	if err != nil {
+		if r.Context().Err() == nil {
+			fail(w, 503, "读取网关状态失败")
+		}
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_, _ = w.Write(data)
+}
+
+func (c Console) loadState(ctx context.Context) ([]byte, error) {
 	observations := make(chan []nodeState, 1)
 	go func() { observations <- c.pollNodes(ctx) }()
 	snap, err := c.Store.Read(ctx)
@@ -82,7 +94,7 @@ func (c Console) state(w http.ResponseWriter, r *http.Request) {
 	for i := range nodes {
 		nodes[i].confirm(snap, routes)
 	}
-	respond(w, 200, map[string]any{
+	return json.Marshal(map[string]any{
 		"user":        map[string]string{"name": c.Identity.name},
 		"writable":    err == nil && c.Store.Mode() == "etcd",
 		"environment": c.Environment, "mode": c.Store.Mode(), "version": snap.Version, "digest": snap.Digest,
@@ -108,6 +120,9 @@ func (c Console) change(w http.ResponseWriter, r *http.Request, action string) {
 	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
 	defer cancel()
 	changes, err := c.Store.Change(ctx, change, c.Identity.name, action != "preview")
+	if action != "preview" || errors.Is(err, ErrConflict) {
+		c.cache.invalidate()
+	}
 	switch {
 	case errors.Is(err, errUndoConflict):
 		fail(w, 409, err.Error())

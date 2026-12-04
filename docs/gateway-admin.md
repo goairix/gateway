@@ -59,6 +59,8 @@ kubectl create secret generic gateway-admin-account --from-file=account.json=/se
 
 ## 运行总览与流量监控
 
+同一管理端进程会合并并发的状态刷新，采集完成后复用结果 1 秒。通过该管理端发布或回滚会立即使缓存失效；节点上报、外部配置修改在后续采集时可见。
+
 管理端流量采集默认关闭。需要在总览和监控页查看请求指标时，在网关配置中启用：
 
 ```yaml

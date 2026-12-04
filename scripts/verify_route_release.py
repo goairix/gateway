@@ -240,8 +240,12 @@ def verify(tmp, resources):
     document = etcd("get", KEY, "--print-value-only")
     assert document.count("before") == 1, document
     etcd("put", KEY, document.replace("before", "after"))
-    updated = api("state")
-    assert updated["version"] != after["version"]
+    def external_edit_visible(previous_version):
+        updated = api("state")
+        assert updated["version"] != previous_version
+        return updated
+
+    updated = eventually(lambda: external_edit_visible(after["version"]))
     rollback = {"rollback_id": after["history"][0]["id"], "reason": "restore timeout"}
     api("rollback", {**rollback, "version": after["version"]}, 409)
     assert api("rollback", {**rollback, "version": updated["version"]})["ok"]
@@ -415,9 +419,11 @@ def verify(tmp, resources):
     stop(second)
     etcd("put", registry_key, json.dumps({**registered, "weight": 1}))
     etcd("put", "/integration/services/users/secondary", json.dumps({**registered, "weight": 1, "host": "localhost"}))
+    previous_version = api("state")["version"]
     doc["routes"][0]["load_balancer"] = "weighted"
     etcd("put", KEY, json.dumps(doc))
     gateway(1)
+    eventually(lambda: external_edit_visible(previous_version))
     eventually(lambda: check_routes(mounted))
 
     def weights(secondary):

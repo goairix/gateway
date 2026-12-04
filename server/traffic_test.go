@@ -10,13 +10,15 @@ import (
 
 	"github.com/goairix/gateway/config"
 	"github.com/goairix/gateway/discovery"
-	"github.com/goairix/gateway/middleware"
 )
 
 func TestTrafficBucketsExpireAndRemainZeroWhenIdle(t *testing.T) {
 	start := time.Date(2026, 1, 2, 12, 0, 7, 0, time.UTC)
 	h := trafficHistory{startedAt: start}
-	track := func(end time.Time, code int, d time.Duration) { h.RequestStarted(); h.RequestFinished(code, end, d) }
+	track := func(end time.Time, code int, d time.Duration) {
+		h.shards[0].RequestStarted()
+		h.shards[0].RequestFinished(code, end, d)
+	}
 	track(start, 200, 250*time.Microsecond)
 	track(start, 404, time.Millisecond)
 	now := start.Add(30 * time.Second)
@@ -57,7 +59,7 @@ func TestTrafficBucketsExpireAndRemainZeroWhenIdle(t *testing.T) {
 
 func TestTrafficCapturedFinalStatusAndAbortedStream(t *testing.T) {
 	h := trafficHistory{startedAt: time.Now().UTC()}
-	wrap := middleware.NewAccessLogWithTraffic(&h)
+	wrap := h.accessLog
 	for _, serve := range []http.HandlerFunc{
 		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(103); w.WriteHeader(503) },
 		func(w http.ResponseWriter, _ *http.Request) { w.(http.Flusher).Flush(); w.WriteHeader(500) },
@@ -82,11 +84,11 @@ func TestTrafficConcurrent(t *testing.T) {
 	now := time.Now().UTC()
 	h := trafficHistory{startedAt: now}
 	var wg sync.WaitGroup
-	for range 16 {
+	for i := range h.shards {
 		wg.Go(func() {
 			for range 200 {
-				h.RequestStarted()
-				h.RequestFinished(500, now, 250*time.Microsecond)
+				h.shards[i].RequestStarted()
+				h.shards[i].RequestFinished(500, now, 250*time.Microsecond)
 			}
 		})
 	}

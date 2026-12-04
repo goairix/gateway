@@ -93,9 +93,20 @@ func (s *Server) buildHandler(cfg *config.Config, traffic *trafficHistory) http.
 	for route := range r.Routes {
 		handlers[route] = s.routeHandler(cfg, route, lookup)
 	}
+	type matchedRouteKey struct{}
+	resolve := func(req *http.Request) *config.RouteConfig {
+		route, _ := r.MatchScoped(req, prefix)
+		return route
+	}
+	if s.cfg.Metrics.Enabled {
+		resolve = func(req *http.Request) *config.RouteConfig {
+			route, _ := req.Context().Value(matchedRouteKey{}).(*config.RouteConfig)
+			return route
+		}
+	}
 	coreHandler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		route, matched := r.MatchScoped(req, prefix)
-		if !matched {
+		route := resolve(req)
+		if route == nil {
 			http.NotFound(w, req)
 			return
 		}
@@ -112,7 +123,7 @@ func (s *Server) buildHandler(cfg *config.Config, traffic *trafficHistory) http.
 	// 构建前置中间件链
 	accessLog := middleware.NewAccessLog()
 	if traffic != nil {
-		accessLog = middleware.NewAccessLogWithTraffic(traffic)
+		accessLog = traffic.accessLog
 	}
 	preRoute := middleware.Chain(
 		middleware.NewTracing(),
@@ -128,13 +139,17 @@ func (s *Server) buildHandler(cfg *config.Config, traffic *trafficHistory) http.
 	mux.HandleFunc(s.healthPath, health.Handler(checkers...))
 	var handler http.Handler = preRoute(coreHandler)
 	if s.cfg.Metrics.Enabled {
-		handler = middleware.NewMetrics(func(req *http.Request) (string, string) {
-			route, matched := r.MatchScoped(req, prefix)
-			if !matched {
+		instrumented := middleware.NewMetrics(func(req *http.Request) (string, string) {
+			route := resolve(req)
+			if route == nil {
 				return "unmatched", "http"
 			}
 			return route.Prefix, proxy.RequestProtocol(req, route.Type)
 		})(handler)
+		handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			route, _ := r.MatchScoped(req, prefix)
+			instrumented.ServeHTTP(w, req.WithContext(context.WithValue(req.Context(), matchedRouteKey{}, route)))
+		})
 	}
 	mux.Handle("/", handler)
 	return mux
