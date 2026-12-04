@@ -475,3 +475,117 @@ func TestDiscoveryClose(t *testing.T) {
 		})
 	}
 }
+
+func TestSubscribeInstancesLifecycle(t *testing.T) {
+	var gets atomic.Int32
+	watches := make(chan context.Context, 2)
+	r := newDiscoveryTestRegistry(t, discoveryKV{get: func(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+		gets.Add(1)
+		return discoveryResponse(1, nil), nil
+	}}, discoveryWatcher{watch: func(ctx context.Context, _ string, _ ...clientv3.OpOption) clientv3.WatchChan {
+		watches <- ctx
+		return nil
+	}})
+	subscribe := func() (*sdk.InstanceSet, func()) {
+		t.Helper()
+		set, release, err := r.SubscribeInstances(t.Context(), "orders")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return set, release
+	}
+	waitWatch := func() context.Context {
+		t.Helper()
+		select {
+		case ctx := <-watches:
+			return ctx
+		case <-time.After(time.Second):
+			t.Fatal("watch did not start")
+			return nil
+		}
+	}
+	first, releaseFirst := subscribe()
+	firstWatch := waitWatch()
+	second, releaseSecond := subscribe()
+	releaseFirst()
+	releaseFirst()
+	if first != second || gets.Load() != 1 || firstWatch.Err() != nil {
+		t.Fatal("subscribers did not retain one shared watch")
+	}
+	releaseSecond()
+	if firstWatch.Err() == nil || len(r.discovery) != 0 {
+		t.Fatal("last subscriber left the watch running")
+	}
+	third, releaseThird := subscribe()
+	thirdWatch := waitWatch()
+	legacy, err := r.GetInstances(t.Context(), "orders")
+	releaseThird()
+	if err != nil || legacy != third || first == third || gets.Load() != 2 || thirdWatch.Err() != nil {
+		t.Fatalf("legacy caller did not retain the new shared watch: %v", err)
+	}
+	_, releaseAfterClose := subscribe()
+	if err := r.Close(); err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	releaseAfterClose()
+	if thirdWatch.Err() == nil {
+		t.Fatal("Close left a shared watch running")
+	}
+	if _, _, err := r.SubscribeInstances(t.Context(), "orders"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("subscribe after Close: %v", err)
+	}
+}
+
+func TestSubscribeInstancesUnsuccessfulLoad(t *testing.T) {
+	unavailable := errors.New("unavailable")
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"failed", unavailable},
+		{"canceled", context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r := newDiscoveryTestRegistry(t, discoveryKV{get: func(query context.Context, _ string, _ ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+				if tc.err == context.Canceled {
+					cancel()
+					<-query.Done()
+					return nil, query.Err()
+				}
+				return nil, unavailable
+			}}, discoveryWatcher{})
+			set, release, err := r.SubscribeInstances(ctx, "orders")
+			if !errors.Is(err, tc.err) || set != nil || release != nil || len(r.discovery) != 0 {
+				t.Fatalf("unsuccessful subscription retained state: %v", err)
+			}
+			r.discoveryWG.Wait()
+		})
+	}
+}
+
+func TestGetInstancesPinnedCacheUsesReadLock(t *testing.T) {
+	r := newDiscoveryTestRegistry(t, discoveryKV{get: func(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+		return discoveryResponse(1, nil), nil
+	}}, discoveryWatcher{watch: func(context.Context, string, ...clientv3.OpOption) clientv3.WatchChan { return nil }})
+	want, err := r.GetInstances(t.Context(), "orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	done := make(chan bool, 1)
+	go func() {
+		set, err := r.GetInstances(t.Context(), "orders")
+		done <- err == nil && set == want
+	}()
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("cached lookup lost the pinned set")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cached lookup blocked behind another reader")
+	}
+}

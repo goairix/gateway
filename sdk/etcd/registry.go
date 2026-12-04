@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -15,10 +16,7 @@ import (
 )
 
 // 服务实例状态常量，与网关 discovery 侧保持一致
-const (
-	statusUp   = "up"   // 正常服务
-	statusDown = "down" // 已下线
-)
+const statusUp = "up"
 
 // instanceValue etcd 中存储的服务实例 JSON 结构，与网关 discovery 侧 etcdInstance 保持一致
 type instanceValue struct {
@@ -91,13 +89,27 @@ func WithHealthChecker(checker sdk.HealthChecker, interval time.Duration) Option
 	}
 }
 
-// registeredInstance 已注册实例的运行时状态
+// 每个 key 由一个 goroutine 串行处理注册、健康状态变化和租约恢复。
 type registeredInstance struct {
-	instance     sdk.ServiceInstance
-	registeredAt string // 注册时间戳
-	leaseID      clientv3.LeaseID
-	cancel       context.CancelFunc // 取消该实例的后台 goroutine
-	healthy      bool               // 当前健康状态
+	r        *Registry
+	key      string
+	ctx      context.Context
+	requests chan registrationRequest
+	cancel   context.CancelFunc
+	done     chan struct{}
+
+	// 以下字段仅由 run 读写。
+	registeredAt string
+	value        string
+	lease        registrationLease
+	changed      <-chan struct{}
+	watchers     sync.WaitGroup
+}
+
+type registrationRequest struct {
+	ctx    context.Context
+	value  *instanceValue // nil 表示注销
+	result chan error
 }
 
 // Registry 基于 etcd 的服务注册与发现实现
@@ -108,6 +120,8 @@ type Registry struct {
 	mu        sync.RWMutex
 	instances map[string]*registeredInstance // instanceKey -> state
 	closed    bool
+	closeOnce sync.Once
+	closeErr  error
 
 	discovery   map[string]*serviceDiscovery
 	discoveryWG sync.WaitGroup
@@ -152,351 +166,338 @@ func (r *Registry) Register(ctx context.Context, instance sdk.ServiceInstance) (
 		instance.ID = uuid.New().String()
 	}
 
-	val, err := json.Marshal(instanceValue{
-		ID:           instance.ID,
-		ServiceName:  instance.Name,
-		Host:         instance.Host,
-		Port:         instance.Port,
-		Weight:       instance.Weight,
-		Version:      instance.Version,
-		Status:       statusUp,
-		RegisteredAt: time.Now().Format(time.RFC3339),
-		Metadata:     instance.Metadata,
-	})
-	if err != nil {
-		return sdk.ServiceInstance{}, fmt.Errorf("序列化实例数据失败: %w", err)
+	value := &instanceValue{
+		ID: instance.ID, ServiceName: instance.Name, Host: instance.Host, Port: instance.Port,
+		Weight: instance.Weight, Version: instance.Version, Status: statusUp, Metadata: maps.Clone(instance.Metadata),
 	}
-
-	key := r.instanceKey(instance)
-
-	// 执行首次注册
-	leaseID, err := r.grantAndPut(ctx, key, val)
-	if err != nil {
+	if err := r.registration(ctx, r.instanceKey(instance), value); err != nil {
 		return sdk.ServiceInstance{}, err
 	}
-
-	instCtx, instCancel := context.WithCancel(context.Background())
-
-	ri := &registeredInstance{
-		instance:     instance,
-		registeredAt: time.Now().Format(time.RFC3339),
-		leaseID:      leaseID,
-		cancel:       instCancel,
-		healthy:      true,
-	}
-
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		instCancel()
-		return sdk.ServiceInstance{}, fmt.Errorf("注册器已关闭")
-	}
-	r.instances[key] = ri
-	r.mu.Unlock()
-
-	// 启动 KeepAlive 维持 + 断线重注册
-	go r.keepAliveLoop(instCtx, key, ri)
-
-	// 启动 key 监听，被外部删除时自动重新写入
-	go r.watchKeyLoop(instCtx, key, ri)
-
-	// 启动健康检查（如果配置了）
-	if r.opts.healthChecker != nil {
-		go r.healthCheckLoop(instCtx, key, ri)
-	}
-
 	return instance, nil
 }
 
-// Deregister 主动注销服务实例
 func (r *Registry) Deregister(ctx context.Context, instance sdk.ServiceInstance) error {
 	if instance.ID == "" {
 		return fmt.Errorf("实例 ID 不能为空")
 	}
+	return r.registration(ctx, r.instanceKey(instance), nil)
+}
 
-	key := r.instanceKey(instance)
-
-	r.mu.Lock()
-	ri, ok := r.instances[key]
-	if ok {
-		delete(r.instances, key)
+func (r *Registry) registration(ctx context.Context, key string, value *instanceValue) error {
+	req := registrationRequest{ctx: ctx, value: value, result: make(chan error)}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		r.mu.Lock()
+		if r.closed {
+			r.mu.Unlock()
+			if value == nil {
+				return nil
+			}
+			return context.Canceled
+		}
+		ri := r.instances[key]
+		if ri == nil {
+			if value == nil {
+				r.mu.Unlock()
+				return nil
+			}
+			ownerCtx, cancel := context.WithCancel(r.client.Ctx())
+			ri = &registeredInstance{
+				r: r, key: key, ctx: ownerCtx, cancel: cancel, registeredAt: time.Now().Format(time.RFC3339),
+				requests: make(chan registrationRequest), done: make(chan struct{}),
+			}
+			if r.instances == nil {
+				r.instances = make(map[string]*registeredInstance)
+			}
+			r.instances[key] = ri
+			go ri.run(req)
+			r.mu.Unlock()
+			return req.wait()
+		}
+		r.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ri.done:
+			continue
+		case ri.requests <- req:
+			return req.wait()
+		}
 	}
-	r.mu.Unlock()
+}
 
-	if !ok {
+func (req registrationRequest) wait() error {
+	select {
+	case err := <-req.result:
+		return err
+	case <-req.ctx.Done():
+		return req.ctx.Err()
+	}
+}
+
+// 未领取的首次注册结果必须回收租约，否则自动生成的 ID 无法由调用方注销。
+func (req registrationRequest) reply(err error) bool {
+	select {
+	case req.result <- err:
+		return true
+	case <-req.ctx.Done():
+		return false
+	}
+}
+
+func (r *Registry) Close() error {
+	r.closeOnce.Do(func() {
+		r.mu.Lock()
+		r.closed = true
+		for _, d := range r.discovery {
+			d.cancel()
+		}
+		r.discovery = nil
+		var owners []*registeredInstance
+		for _, ri := range r.instances {
+			ri.cancel()
+			owners = append(owners, ri)
+		}
+		r.mu.Unlock()
+		for _, ri := range owners {
+			<-ri.done
+		}
+		r.discoveryWG.Wait()
+		r.closeErr = r.client.Close()
+	})
+	return r.closeErr
+}
+
+type registrationLease struct {
+	id     clientv3.LeaseID
+	alive  <-chan *clientv3.LeaseKeepAliveResponse
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (ri *registeredInstance) run(first registrationRequest) {
+	defer func() {
+		ri.cancel()
+		if err := ri.stopLease(context.Background()); err != nil {
+			slog.Warn("撤销租约失败", "key", ri.key, "error", err)
+		}
+		ri.watchers.Wait()
+		ri.r.mu.Lock()
+		delete(ri.r.instances, ri.key)
+		close(ri.done)
+		ri.r.mu.Unlock()
+	}()
+	err := ri.handle(first, true)
+	if !first.reply(err) || err != nil {
+		return
+	}
+
+	healthy := true
+	var health <-chan bool
+	if ri.r.opts.healthChecker != nil {
+		updates := make(chan bool)
+		health = updates
+		// 探针可能调用 Close。关闭时取消探针上下文，只等待访问 etcd 的 Watch 退出。
+		go ri.checkHealth(updates)
+	}
+	var retry <-chan time.Time
+	delay := time.Second
+	maxDelay := max(time.Second, min(ri.r.opts.ttl, 30*time.Second))
+	schedule := func() {
+		retry = time.After(delay)
+		delay = min(delay*2, maxDelay)
+	}
+
+	for ri.ctx.Err() == nil {
+		select {
+		case <-ri.ctx.Done():
+			return
+		case req := <-ri.requests:
+			err := ri.handle(req, healthy)
+			if err == nil && ri.changed != nil {
+				retry = nil
+			}
+			req.reply(err)
+			if req.value == nil {
+				return
+			}
+		case resp, ok := <-ri.lease.alive:
+			if ok && resp != nil && resp.TTL > 0 {
+				delay = time.Second
+				continue
+			}
+			if err := ri.stopLease(ri.ctx); err != nil {
+				slog.Warn("续租中断后撤销租约失败", "key", ri.key, "error", err)
+			}
+			schedule()
+		case <-ri.changed:
+			ri.changed = nil
+			schedule()
+		case <-retry:
+			retry = nil
+			if err := ri.publish(ri.ctx, ri.value); err != nil {
+				slog.Warn("恢复服务注册失败", "key", ri.key, "error", err, "retry_after", delay)
+				schedule()
+			}
+		case healthy = <-health:
+			if healthy {
+				delay = time.Second
+				retry = time.After(0)
+			} else {
+				retry = nil
+				if err := ri.stopLease(ri.ctx); err != nil {
+					slog.Warn("摘除不健康实例失败", "key", ri.key, "error", err)
+				}
+			}
+		}
+	}
+}
+
+func (ri *registeredInstance) checkHealth(updates chan<- bool) {
+	ticker := time.NewTicker(ri.r.opts.healthInterval)
+	defer ticker.Stop()
+	healthy := true
+	for {
+		select {
+		case <-ri.ctx.Done():
+			return
+		case <-ticker.C:
+			probe, cancel := context.WithTimeout(ri.ctx, ri.r.opts.healthInterval)
+			err := ri.r.opts.healthChecker(probe)
+			cancel()
+			if healthy == (err == nil) {
+				continue
+			}
+			healthy = err == nil
+			select {
+			case updates <- healthy:
+			case <-ri.ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+func (ri *registeredInstance) handle(req registrationRequest, healthy bool) error {
+	opCtx, cancel := context.WithCancel(req.ctx)
+	unlink := context.AfterFunc(ri.ctx, cancel)
+	defer unlink()
+	defer cancel()
+	if err := ri.ctx.Err(); err != nil {
+		return err
+	}
+	if req.value == nil {
+		return ri.stopLease(opCtx)
+	}
+	req.value.RegisteredAt = ri.registeredAt
+	data, err := json.Marshal(req.value)
+	if err != nil {
+		return err
+	}
+	next := string(data)
+	if next == ri.value {
 		return nil
 	}
-
-	// 停止后台 goroutine
-	ri.cancel()
-
-	// 撤销租约，自动删除关联 key
-	if _, err := r.client.Revoke(ctx, ri.leaseID); err != nil {
-		return fmt.Errorf("撤销 etcd 租约失败: %w", err)
+	if healthy {
+		if err := ri.publish(opCtx, next); err != nil {
+			return err
+		}
 	}
-
+	ri.value = next
 	return nil
 }
 
-// Close 关闭注册器，注销所有实例并关闭 etcd 客户端
-func (r *Registry) Close() error {
-	r.mu.Lock()
-	r.closed = true
-	for _, d := range r.discovery {
-		d.cancel()
+func (ri *registeredInstance) publish(parent context.Context, data string) error {
+	id := ri.lease.id
+	if id == 0 {
+		rpc, cancel := ri.r.rpcContext(parent)
+		grant, err := ri.r.client.Grant(rpc, max(1, int64(ri.r.opts.ttl/time.Second)))
+		cancel()
+		if err != nil {
+			return fmt.Errorf("创建 etcd 租约失败: %w", err)
+		}
+		id = grant.ID
 	}
-	r.discovery = nil
-	instances := make(map[string]*registeredInstance, len(r.instances))
-	for k, v := range r.instances {
-		instances[k] = v
+	rpc, cancel := ri.r.rpcContext(parent)
+	resp, err := ri.r.client.Put(rpc, ri.key, data, clientv3.WithLease(id))
+	cancel()
+	if err != nil {
+		if ri.lease.id == 0 {
+			if revokeErr := ri.r.revoke(context.Background(), id); revokeErr != nil {
+				slog.Warn("撤销未使用租约失败", "key", ri.key, "error", revokeErr)
+			}
+		}
+		return fmt.Errorf("写入 etcd 失败: %w", err)
 	}
-	r.instances = make(map[string]*registeredInstance)
-	r.mu.Unlock()
+	if ri.lease.id == 0 {
+		streamCtx, cancel := context.WithCancel(ri.ctx)
+		alive, err := ri.r.client.KeepAlive(streamCtx, id)
+		ri.lease = registrationLease{id: id, ctx: streamCtx, cancel: cancel, alive: alive}
+		if err != nil {
+			if revokeErr := ri.stopLease(context.Background()); revokeErr != nil {
+				slog.Warn("撤销未续租租约失败", "key", ri.key, "error", revokeErr)
+			}
+			return err
+		}
+	}
+	if ri.changed == nil {
+		// 从刚写入的修订号开始监听，覆盖 Put 和 Watch 之间的删除。
+		done := make(chan struct{})
+		ri.changed = done
+		ctx := ri.lease.ctx
+		revision := resp.Header.GetRevision() + 1
+		ri.watchers.Go(func() { defer close(done); ri.watchUntilDeleted(ctx, revision) })
+	}
+	return nil
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), r.opts.dialTimeout)
+func (ri *registeredInstance) watchUntilDeleted(parent context.Context, revision int64) {
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-
-	// 停止所有后台 goroutine 并撤销租约
-	for _, ri := range instances {
-		ri.cancel()
-		if _, err := r.client.Revoke(ctx, ri.leaseID); err != nil {
-			slog.Warn("关闭时撤销租约失败", "error", err)
-		}
-	}
-
-	r.discoveryWG.Wait()
-	return r.client.Close()
-}
-
-// grantAndPut 创建租约并写入 key
-func (r *Registry) grantAndPut(ctx context.Context, key string, val []byte) (clientv3.LeaseID, error) {
-	ttlSeconds := int64(r.opts.ttl.Seconds())
-	if ttlSeconds < 1 {
-		ttlSeconds = 1
-	}
-
-	lease, err := r.client.Grant(ctx, ttlSeconds)
-	if err != nil {
-		return 0, fmt.Errorf("创建 etcd 租约失败: %w", err)
-	}
-
-	_, err = r.client.Put(ctx, key, string(val), clientv3.WithLease(lease.ID))
-	if err != nil {
-		return 0, fmt.Errorf("写入 etcd 失败: %w", err)
-	}
-
-	return lease.ID, nil
-}
-
-// keepAliveLoop 维持心跳，KeepAlive 通道关闭后自动重注册
-func (r *Registry) keepAliveLoop(ctx context.Context, key string, ri *registeredInstance) {
-	for {
-		ch, err := r.client.KeepAlive(ctx, ri.leaseID)
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			slog.Warn("启动 KeepAlive 失败，稍后重试", "key", key, "error", err)
-			if !r.sleepOrDone(ctx, r.opts.ttl/3) {
-				return
-			}
-			continue
-		}
-
-		// 消费 KeepAlive 响应
-		alive := true
-		for alive {
-			select {
-			case <-ctx.Done():
-				return
-			case _, ok := <-ch:
-				if !ok {
-					alive = false
-				}
-			}
-		}
-
-		// KeepAlive 通道关闭，说明租约已失效（网络断开、etcd 重启等）
-		slog.Warn("KeepAlive 通道关闭，尝试重新注册", "key", key)
-
-		if err := r.reRegister(ctx, key, ri); err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			slog.Error("重新注册失败，稍后重试", "key", key, "error", err)
-		}
-	}
-}
-
-// watchKeyLoop 监听自身 key，被外部删除时立即重新写入
-// 解决的问题：key 被手动删除但租约仍存活时，KeepAlive 不会感知到 key 丢失
-func (r *Registry) watchKeyLoop(ctx context.Context, key string, ri *registeredInstance) {
-	for {
-		watchCh := r.client.Watch(ctx, key)
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case resp, ok := <-watchCh:
-				if !ok {
-					// Watch 通道关闭，重建
-					goto RESTART
-				}
-				if resp.Err() != nil {
-					slog.Warn("Watch key 错误，重建监听", "key", key, "error", resp.Err())
-					goto RESTART
-				}
-				for _, ev := range resp.Events {
-					if ev.Type == clientv3.EventTypeDelete {
-						r.handleKeyDeleted(ctx, key, ri)
-					}
-				}
-			}
-		}
-	RESTART:
-		if !r.sleepOrDone(ctx, time.Second) {
-			return
-		}
-	}
-}
-
-// handleKeyDeleted key 被外部删除时，重新用当前租约写入
-func (r *Registry) handleKeyDeleted(ctx context.Context, key string, ri *registeredInstance) {
-	r.mu.Lock()
-	healthy := ri.healthy
-	leaseID := ri.leaseID
-	r.mu.Unlock()
-
-	if !healthy {
-		slog.Info("key 被删除但实例不健康，跳过重写", "key", key)
-		return
-	}
-
-	slog.Warn("key 被外部删除，重新写入", "key", key)
-
-	// 用当前租约重新 Put，无需新建租约
-	val, err := r.buildValue(ri)
-	if err != nil {
-		slog.Error("构建实例数据失败", "key", key, "error", err)
-		return
-	}
-	_, err = r.client.Put(ctx, key, string(val), clientv3.WithLease(leaseID))
-	if err != nil {
-		slog.Error("重新写入 key 失败", "key", key, "error", err)
-	}
-}
-
-// reRegister 重新创建租约并写入 key，带退避重试
-func (r *Registry) reRegister(ctx context.Context, key string, ri *registeredInstance) error {
-	backoff := time.Second
-	maxBackoff := r.opts.ttl
-
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-
-		// 仅在健康状态下重注册
-		r.mu.Lock()
-		healthy := ri.healthy
-		r.mu.Unlock()
-
-		if !healthy {
-			if !r.sleepOrDone(ctx, backoff) {
-				return ctx.Err()
-			}
-			continue
-		}
-
-		val, err := r.buildValue(ri)
-		if err != nil {
-			slog.Warn("构建实例数据失败", "key", key, "error", err)
-			if !r.sleepOrDone(ctx, backoff) {
-				return ctx.Err()
-			}
-			continue
-		}
-
-		leaseID, err := r.grantAndPut(ctx, key, val)
-		if err == nil {
-			r.mu.Lock()
-			ri.leaseID = leaseID
-			r.mu.Unlock()
-			slog.Info("重新注册成功", "key", key)
-			return nil
-		}
-
-		slog.Warn("重新注册失败", "key", key, "error", err, "retry_after", backoff)
-		if !r.sleepOrDone(ctx, backoff) {
-			return ctx.Err()
-		}
-
-		// 指数退避
-		backoff *= 2
-		if backoff > maxBackoff {
-			backoff = maxBackoff
-		}
-	}
-}
-
-// healthCheckLoop 定期执行健康检查，不健康时注销，恢复后重新注册
-func (r *Registry) healthCheckLoop(ctx context.Context, key string, ri *registeredInstance) {
-	ticker := time.NewTicker(r.opts.healthInterval)
-	defer ticker.Stop()
-
+	events := ri.r.client.Watch(ctx, ri.key, clientv3.WithRev(revision))
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			checkCtx, cancel := context.WithTimeout(ctx, r.opts.healthInterval)
-			err := r.opts.healthChecker(checkCtx)
-			cancel()
-
-			r.mu.Lock()
-			wasHealthy := ri.healthy
-			r.mu.Unlock()
-
-			if err != nil && wasHealthy {
-				// 健康 -> 不健康：主动摘除
-				slog.Warn("健康检查失败，摘除实例", "key", key, "error", err)
-				r.mu.Lock()
-				ri.healthy = false
-				r.mu.Unlock()
-				r.revokeQuietly(ri.leaseID)
-
-			} else if err == nil && !wasHealthy {
-				// 不健康 -> 健康：重新注册
-				slog.Info("健康检查恢复，重新注册实例", "key", key)
-				r.mu.Lock()
-				ri.healthy = true
-				r.mu.Unlock()
-
-				val, buildErr := r.buildValue(ri)
-				if buildErr != nil {
-					slog.Error("构建实例数据失败", "key", key, "error", buildErr)
-				} else {
-					leaseID, regErr := r.grantAndPut(ctx, key, val)
-					if regErr != nil {
-						slog.Error("健康恢复后重注册失败", "key", key, "error", regErr)
-					} else {
-						r.mu.Lock()
-						ri.leaseID = leaseID
-						r.mu.Unlock()
-					}
+		case resp, ok := <-events:
+			if !ok || resp.Err() != nil {
+				return
+			}
+			for _, ev := range resp.Events {
+				if ev.Type == clientv3.EventTypeDelete {
+					return
 				}
 			}
 		}
 	}
 }
 
-// revokeQuietly 静默撤销租约
-func (r *Registry) revokeQuietly(leaseID clientv3.LeaseID) {
-	ctx, cancel := context.WithTimeout(context.Background(), r.opts.dialTimeout)
-	defer cancel()
-	if _, err := r.client.Revoke(ctx, leaseID); err != nil {
-		slog.Warn("撤销租约失败", "error", err)
+func (ri *registeredInstance) stopLease(parent context.Context) error {
+	ri.changed = nil
+	if ri.lease.id == 0 {
+		return nil
 	}
+	ri.lease.cancel()
+	id := ri.lease.id
+	ri.lease = registrationLease{}
+	return ri.r.revoke(parent, id)
+}
+
+func (r *Registry) rpcContext(parent context.Context) (context.Context, context.CancelFunc) {
+	timeout := r.opts.dialTimeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	return context.WithTimeout(parent, timeout)
+}
+
+func (r *Registry) revoke(parent context.Context, id clientv3.LeaseID) error {
+	rpc, cancel := r.rpcContext(parent)
+	defer cancel()
+	_, err := r.client.Revoke(rpc, id)
+	return err
 }
 
 // sleepOrDone 等待指定时间或 context 取消，返回 false 表示 context 已取消
@@ -514,23 +515,4 @@ func (r *Registry) sleepOrDone(ctx context.Context, d time.Duration) bool {
 // instanceKey 生成 etcd key: {prefix}{serviceName}/{instanceID}
 func (r *Registry) instanceKey(inst sdk.ServiceInstance) string {
 	return r.opts.prefix + inst.Name + "/" + inst.ID
-}
-
-// buildValue 根据当前实例状态构建 JSON value
-func (r *Registry) buildValue(ri *registeredInstance) ([]byte, error) {
-	status := statusUp
-	if !ri.healthy {
-		status = statusDown
-	}
-	return json.Marshal(instanceValue{
-		ID:           ri.instance.ID,
-		ServiceName:  ri.instance.Name,
-		Host:         ri.instance.Host,
-		Port:         ri.instance.Port,
-		Weight:       ri.instance.Weight,
-		Version:      ri.instance.Version,
-		Status:       status,
-		RegisteredAt: ri.registeredAt,
-		Metadata:     ri.instance.Metadata,
-	})
 }

@@ -1,7 +1,9 @@
 package sdk
 
 import (
+	"fmt"
 	"math"
+	"strconv"
 	"sync"
 	"testing"
 )
@@ -248,4 +250,196 @@ func TestInstanceSetConcurrentChanges(t *testing.T) {
 		set.Update([]ServiceInstance{{ID: "a", Weight: 1}, {ID: "b", Weight: 3}})
 	}
 	wg.Wait()
+}
+
+func TestInstanceSetSelectEndpoint(t *testing.T) {
+	var set InstanceSet
+	host, port, ok, err := set.SelectEndpoint()
+	if host != "" || port != 0 || ok || err != nil {
+		t.Fatalf("empty SelectEndpoint() = %q %d %t %v", host, port, ok, err)
+	}
+	for _, rules := range [][]BalanceRule{{"invalid"}, {RoundRobin, Random}} {
+		if _, _, ok, err := set.SelectEndpoint(rules...); err == nil || ok {
+			t.Fatalf("SelectEndpoint(%v) = ok %t, err %v", rules, ok, err)
+		}
+	}
+
+	set.Update([]ServiceInstance{{ID: "c", Port: 3, Weight: -1}, {ID: "b", Port: 2, Weight: 1}, {ID: "a", Port: 1}})
+	check := func(rule BalanceRule, want int) {
+		t.Helper()
+		_, port, ok, err := set.SelectEndpoint(rule)
+		if err != nil || !ok || port != want {
+			t.Fatalf("SelectEndpoint(%q) = port %d, ok %t, err %v; want port %d", rule, port, ok, err, want)
+		}
+	}
+	check(WeightedRoundRobin, 1)
+	check(RoundRobin, 1)
+	check(RoundRobin, 2)
+	set.Apply(map[string]*ServiceInstance{"c": {Host: "::1", Port: 3, Weight: 0}})
+	check(WeightedRoundRobin, 2)
+	all := set.All()
+	all[0].Version = "new"
+	set.Update(all)
+	host, port, ok, err = set.SelectEndpoint(WeightedRoundRobin)
+	if host != "::1" || port != 3 || !ok || err != nil {
+		t.Fatalf("SelectEndpoint() = %q %d %t %v", host, port, ok, err)
+	}
+	selected, err := set.Select(WeightedRoundRobin)
+	if err != nil || selected == nil || selected.ID != "a" {
+		t.Fatalf("weighted cycle Select() = %v, %v", selected, err)
+	}
+}
+
+func TestInstanceSetMixedWeightBounds(t *testing.T) {
+	set := NewInstanceSet([]ServiceInstance{{ID: "a", Weight: math.MaxInt}, {ID: "b", Weight: math.MaxInt / 2}, {ID: "c", Weight: -1}})
+	for _, want := range []string{"a", "b", "a", "a", "b", "a"} {
+		got, err := set.Select(WeightedRoundRobin)
+		if err != nil || got == nil || got.ID != want {
+			t.Fatalf("Select() = %v %v, want %s", got, err, want)
+		}
+	}
+}
+
+func TestInstanceSetMergeChanges(t *testing.T) {
+	set := NewInstanceSet([]ServiceInstance{{ID: "b"}, {ID: "f"}, {ID: "g"}, {ID: "m"}})
+	previous := set.snapshot()
+	update := &ServiceInstance{ID: "ignored", Metadata: map[string]string{"version": "original"}}
+	set.Apply(map[string]*ServiceInstance{
+		"a": update, "b": nil, "c": update, "d": update, "f": update, "g": nil, "h": nil, "z": update,
+	})
+	update.Metadata["version"] = "external"
+	all := set.All()
+	want := []string{"a", "c", "d", "f", "m", "z"}
+	if len(all) != len(want) {
+		t.Fatalf("All() = %v", all)
+	}
+	for i, id := range want {
+		if all[i].ID != id || (id != "m" && all[i].Metadata["version"] != "original") {
+			t.Fatalf("All()[%d] = %+v", i, all[i])
+		}
+	}
+	if previous.instances[0].ID != "b" || previous.instances[1].Metadata != nil || update.ID != "ignored" {
+		t.Fatal("Apply mutated its inputs or the previous snapshot")
+	}
+}
+
+func TestInstanceSetMixedWeightCycle(t *testing.T) {
+	unit := math.MaxInt / 11
+	for _, tc := range []struct {
+		name    string
+		weights []int
+		cached  bool
+	}{
+		{"common divisor", []int{6, 9, 15}, true},
+		{"ties", []int{3, 0, 3, -1}, true},
+		{"extreme ratio", []int{math.MaxInt, 1}, false},
+		{"floating point rounding", []int{2 * unit, 3 * unit, 5 * unit}, strconv.IntSize == 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			instances := make([]ServiceInstance, len(tc.weights))
+			for i, weight := range tc.weights {
+				instances[i] = ServiceInstance{ID: fmt.Sprint(i), Port: i, Weight: weight}
+			}
+			set := NewInstanceSet(instances)
+			current := make([]float64, len(instances))
+			for i := range 150 {
+				switch i {
+				case 4, 17:
+					instances[0].Version = fmt.Sprint(i)
+					set.Apply(map[string]*ServiceInstance{"0": &instances[0]})
+				case 71:
+					state := set.snapshot().weights
+					if got := len(state.cycle) > 0; got != tc.cached {
+						t.Fatalf("cached cycle = %t, want %t", got, tc.cached)
+					}
+					instances[0].Weight = 2
+					set.Update(instances)
+					clear(current)
+				}
+				want, total := 0, 0.0
+				for j, instance := range instances {
+					weight := float64(max(instance.Weight, 1))
+					current[j] += weight
+					total += weight
+					if current[j] > current[want] {
+						want = j
+					}
+				}
+				current[want] -= total
+				_, got, ok, err := set.SelectEndpoint(WeightedRoundRobin)
+				if err != nil || !ok || got != want {
+					t.Fatalf("step %d got port %d, ok %t, err %v; want port %d", i, got, ok, err, want)
+				}
+			}
+		})
+	}
+}
+
+func benchmarkPool(size int) []ServiceInstance {
+	instances := make([]ServiceInstance, size)
+	for i := range instances {
+		instances[i] = ServiceInstance{ID: fmt.Sprintf("%05d", i*2), Host: "localhost", Port: i, Weight: 1, Metadata: map[string]string{"env": "test"}}
+	}
+	return instances
+}
+
+func BenchmarkInstanceSetApply(b *testing.B) {
+	const size = 4096
+	for _, batch := range []int{1, 64} {
+		b.Run(fmt.Sprintf("batch=%d", batch), func(b *testing.B) {
+			set := NewInstanceSet(benchmarkPool(size))
+			add, remove := map[string]*ServiceInstance{}, map[string]*ServiceInstance{}
+			for i := range batch {
+				id := fmt.Sprintf("%05d", i*size/batch*2+1)
+				add[id] = &ServiceInstance{Weight: 1}
+				remove[id] = nil
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				set.Apply(add)
+				set.Apply(remove)
+			}
+		})
+	}
+}
+
+func BenchmarkInstanceSetSelect(b *testing.B) {
+	set := NewInstanceSet(benchmarkPool(4096))
+	for _, rule := range []BalanceRule{WeightedRoundRobin, RoundRobin} {
+		b.Run(string(rule), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				set.Select(rule)
+			}
+		})
+	}
+}
+
+func BenchmarkInstanceSetSelectEndpoint(b *testing.B) {
+	set := NewInstanceSet(benchmarkPool(4096))
+	for _, rule := range []BalanceRule{WeightedRoundRobin, RoundRobin} {
+		b.Run(string(rule), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				set.SelectEndpoint(rule)
+			}
+		})
+	}
+}
+
+func BenchmarkInstanceSetMixedWeights(b *testing.B) {
+	instances := benchmarkPool(1024)
+	period := 0
+	for i := range instances {
+		instances[i].Weight = i%3 + 1
+		period += instances[i].Weight
+	}
+	set := NewInstanceSet(instances)
+	for range period {
+		set.SelectEndpoint(WeightedRoundRobin)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		set.SelectEndpoint(WeightedRoundRobin)
+	}
 }

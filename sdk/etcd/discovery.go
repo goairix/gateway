@@ -20,6 +20,10 @@ type serviceDiscovery struct {
 	cancel context.CancelFunc
 	set    *sdk.InstanceSet
 
+	// pinned 和 subscribers 由 Registry.mu 保护。
+	pinned      bool
+	subscribers int
+
 	mu        sync.RWMutex
 	instances map[string]sdk.ServiceInstance
 	err       error
@@ -28,49 +32,86 @@ type serviceDiscovery struct {
 // GetInstances 按服务名懒加载并建立 Watch，返回持续更新的共享实例集。
 // 无可用实例返回空实例集；等待首次查询时支持 ctx 取消。
 func (r *Registry) GetInstances(ctx context.Context, serviceName string) (*sdk.InstanceSet, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	r.mu.RLock()
-	d, closed := r.discovery[serviceName], r.closed
+	d := r.discovery[serviceName]
+	pinned := !r.closed && d != nil && d.pinned
 	r.mu.RUnlock()
-	if closed {
-		return nil, context.Canceled
+	if pinned {
+		return d.waitInstances(ctx)
+	}
+	set, _, err := r.acquireInstances(ctx, serviceName, true)
+	return set, err
+}
+
+// SubscribeInstances 共享服务的 Watch。ctx 控制首次加载，成功后调用 release 释放订阅。
+// 最后一个订阅释放后停止 Watch，GetInstances 使用过的服务则持续更新至 Close。
+func (r *Registry) SubscribeInstances(ctx context.Context, serviceName string) (*sdk.InstanceSet, func(), error) {
+	return r.acquireInstances(ctx, serviceName, false)
+}
+
+func (r *Registry) acquireInstances(ctx context.Context, serviceName string, pin bool) (*sdk.InstanceSet, func(), error) {
+	r.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		r.mu.Unlock()
+		return nil, nil, err
+	}
+	if r.closed {
+		r.mu.Unlock()
+		return nil, nil, context.Canceled
 	}
 	if serviceName == "" {
-		return sdk.NewInstanceSet(nil), nil
-	}
-	if d == nil {
-		r.mu.Lock()
-		if r.closed {
-			r.mu.Unlock()
-			return nil, context.Canceled
-		}
-		d = r.discovery[serviceName]
-		if d == nil {
-			watchCtx, cancel := context.WithCancel(r.client.Ctx())
-			d = &serviceDiscovery{
-				name:   serviceName,
-				prefix: r.opts.prefix + serviceName + "/",
-				ready:  make(chan struct{}),
-				cancel: cancel,
-				set:    sdk.NewInstanceSet(nil),
-			}
-			if r.discovery == nil {
-				r.discovery = make(map[string]*serviceDiscovery)
-			}
-			r.discovery[serviceName] = d
-			// 与 Close 共用锁，确保 Wait 开始后不会再添加后台任务。
-			r.discoveryWG.Add(1)
-			go r.discoveryLoop(watchCtx, d)
-		}
 		r.mu.Unlock()
+		return sdk.NewInstanceSet(nil), func() {}, nil
 	}
+	d := r.discovery[serviceName]
+	if d == nil {
+		watchCtx, cancel := context.WithCancel(r.client.Ctx())
+		d = &serviceDiscovery{
+			name:   serviceName,
+			prefix: r.opts.prefix + serviceName + "/",
+			ready:  make(chan struct{}),
+			cancel: cancel,
+			set:    sdk.NewInstanceSet(nil),
+		}
+		if r.discovery == nil {
+			r.discovery = make(map[string]*serviceDiscovery)
+		}
+		r.discovery[serviceName] = d
+		r.discoveryWG.Add(1)
+		go r.discoveryLoop(watchCtx, d)
+	}
+	if pin {
+		d.pinned = true
+		r.mu.Unlock()
+		set, err := d.waitInstances(ctx)
+		return set, nil, err
+	}
+	d.subscribers++
+	r.mu.Unlock()
+	release := sync.OnceFunc(func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		d.subscribers--
+		if d.subscribers == 0 && !d.pinned && r.discovery[serviceName] == d {
+			delete(r.discovery, serviceName)
+			d.cancel()
+		}
+	})
+	set, err := d.waitInstances(ctx)
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	return set, release, nil
+}
 
+func (d *serviceDiscovery) waitInstances(ctx context.Context) (*sdk.InstanceSet, error) {
 	select {
 	case <-d.ready:
 	case <-ctx.Done():
-		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	d.mu.RLock()
 	defer d.mu.RUnlock()

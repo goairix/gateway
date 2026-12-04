@@ -242,6 +242,23 @@ etcd 中的服务实例以 JSON 格式注册在 `{prefix}/{serviceName}/{instanc
 
 网关启动时全量加载，之后通过 Watch 实时感知实例上下线。
 
+### Go SDK 的动态服务订阅
+
+对长期依赖的服务，调用 `GetInstances` 一次并保留返回的实例集，它会跟随 Watch 更新到注册器关闭。对临时依赖的服务，使用 etcd 注册器的 `SubscribeInstances`。多个订阅共享 Watch，每个调用方在消费结束时释放自己的订阅。
+
+```go
+func watchService(ctx context.Context, registry *etcd.Registry, name string, consume func(*sdk.InstanceSet) error) error {
+	set, release, err := registry.SubscribeInstances(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return consume(set)
+}
+```
+
+仅需连接地址时，使用 `host, port, ok, err := set.SelectEndpoint()`；空集合返回 `ok == false`。它与 `Select` 共享所选策略的轮询进度。需要版本、权重或元数据时使用 `Select`，返回的实例可由调用方独立修改。重复注册同一实例时，传入相同的服务名和实例 ID；首次省略 ID 时，应保留 `Register` 返回的 ID。
+
 ---
 
 ## 路由配置
