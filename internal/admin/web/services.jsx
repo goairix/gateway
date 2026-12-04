@@ -116,7 +116,7 @@ export default function Services({ inventory, nodes, canWrite, create, control, 
             </h2>
             <div className="actions">
               {!configError && <button onClick={() => openRoutes(detail.name)}>查看关联路由</button>}
-              {canWrite && (
+              {create && (
                 <button className="primary" onClick={() => create(detail.name)}>
                   新增关联路由
                 </button>

@@ -31,7 +31,7 @@ routes:
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := (Console{Store: store, Viewer: "view", ViewerPassword: "ro"}).Handler()
+	handler := (Console{Store: store, Identity: testIdentity(t, "admin", "secret", "view", "ro")}).Handler()
 	trial := func(path, version string, draft any, want int) map[string]trialResult {
 		t.Helper()
 		body, err := json.Marshal(map[string]any{"path": path, "version": version, "draft": draft})

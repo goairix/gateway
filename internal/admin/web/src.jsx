@@ -2,6 +2,7 @@ import React, { Fragment, useCallback, useEffect, useRef, useState } from 'react
 import { createRoot } from 'react-dom/client'
 import { FilterChoices, Icon, Search, Metrics, Chart, Loads, fmt } from './widgets'
 import { trafficWindow, serviceInventory, instancePolicy, routeRole } from './telemetry'
+import { Access, Login } from './access'
 import Services, { ServiceImpact } from './services'
 import RouteTrial from './route-trial'
 import HistoryDetails from './history-details'
@@ -10,14 +11,19 @@ import './style.css'
 async function api(path, body) {
   const response = await fetch('/api/' + path, {
     cache: 'no-store',
+    headers: { 'X-Gateway-Console': '1', ...(body && { 'Content-Type': 'application/json' }) },
     ...(body && {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
   })
   const data = await response.json().catch(() => null)
-  if (!response.ok) throw new Error(data?.error || '请求失败（HTTP ' + response.status + '）')
+  if (response.status === 401 && !['login', 'session'].includes(path))
+    window.dispatchEvent(new Event('session-ended'))
+  if (!response.ok)
+    throw Object.assign(new Error(data?.error || '请求失败（HTTP ' + response.status + '）'), {
+      status: response.status,
+    })
   if (!data) throw new Error('网关返回了无效响应')
   return data
 }
@@ -288,7 +294,8 @@ function ChangeDialog({ draft, state, close, saved, refreshError }) {
   const [preview, setPreview] = useState(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const stale = state.version !== draft.version || state.mode !== 'etcd' || state.writable === false
+  const needed = draft.record ? 'config.rollback' : draft.control ? 'services.control' : 'routes.publish'
+  const stale = state.version !== draft.version || !state.writable || !state.user.permissions.includes(needed)
   const rollback = Boolean(draft.record)
   const operation = rollback ? '回滚' : actions[draft.operation]
   const hasFields = ['create', 'update'].includes(draft.operation)
@@ -389,7 +396,7 @@ function ChangeDialog({ draft, state, close, saved, refreshError }) {
               disabled={stale || busy}
               mode={state.mode}
               environment={state.environment}
-              writable={state.writable}
+              writable={state.writable && state.user.permissions.includes('cases.manage')}
               initialPath={(state.route_prefix || '') + (draft.route?.prefix || '/')}
               draft={
                 validChange
@@ -461,6 +468,7 @@ const pages = {
   nodes: '节点状态',
   traffic: '流量监控',
   history: '发布记录',
+  access: '账号与权限',
 }
 
 function locationView() {
@@ -472,7 +480,7 @@ function locationView() {
   }
 }
 
-function RoutePage({ routes, selected, change, version, globalPrefix, mode, environment }) {
+function RoutePage({ routes, selected, change, manageCases, version, globalPrefix, mode, environment }) {
   const [search, setSearch] = useState(''),
     [protocol, setProtocol] = useState('')
   const list = routes.filter(
@@ -527,7 +535,7 @@ function RoutePage({ routes, selected, change, version, globalPrefix, mode, envi
           api={api}
           mode={mode}
           environment={environment}
-          writable={!!change}
+          writable={manageCases}
           version={version}
           initialPath={(globalPrefix || '') + (list[0]?.prefix || '/')}
         />
@@ -827,7 +835,7 @@ function NodePage({ nodes, name }) {
   )
 }
 
-function App() {
+function App({ initialUser, signedOut }) {
   const [state, setState] = useState(null)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -877,7 +885,20 @@ function App() {
   const routes = state?.routes || [],
     nodes = state?.nodes || [],
     history = state?.history || []
-  const writable = state?.mode === 'etcd' && state.writable !== false
+  const user = state?.user || initialUser
+  const can = (key) => user.permissions.includes(key)
+  const writable = state?.mode === 'etcd' && state.writable
+  const [leaving, setLeaving] = useState(false)
+  async function logout() {
+    setLeaving(true)
+    try {
+      await api('logout', {})
+      signedOut()
+    } catch (e) {
+      setError(e.message)
+      setLeaving(false)
+    }
+  }
   function startChange(operation, route, service) {
     setNotice('')
     setDraft({ operation, route, service, version: state.version })
@@ -898,17 +919,19 @@ function App() {
           <b>网关运维台</b>
         </a>
         <nav aria-label="主导航">
-          {Object.entries(pages).map(([id, title]) => (
-            <a href={'#' + id} key={id} aria-current={page === id ? 'page' : undefined}>
-              <Icon name={id} />
-              {title}
-            </a>
-          ))}
+          {Object.entries(pages)
+            .filter(([id]) => id !== 'access' || can('access.manage'))
+            .map(([id, title]) => (
+              <a href={'#' + id} key={id} aria-current={page === id ? 'page' : undefined}>
+                <Icon name={id} />
+                {title}
+              </a>
+            ))}
         </nav>
         {state && (
           <div className="railfoot">
             <Icon name="shield" />
-            <span>{writable ? '运维账号 · 可发布' : '当前只读'}</span>
+            <span>{state.mode === 'etcd' ? 'etcd 配置' : '静态配置 · 只读'}</span>
           </div>
         )}
       </aside>
@@ -919,25 +942,36 @@ function App() {
             运维工作区 <span>/</span>
             <b>{pages[page]}</b>
           </div>
-          {state && (
-            <span className="envtag">
-              <i />
-              {state.environment || '默认环境'}
-            </span>
-          )}
+          <div className="account-bar">
+            {state && (
+              <span className="envtag">
+                <i />
+                {state.environment || '默认环境'}
+              </span>
+            )}
+            <b>{user.name}</b>
+            <span className="user-role">{user.role}</span>
+            <button onClick={logout} disabled={leaving}>
+              退出登录
+            </button>
+          </div>
         </header>
         <main>
           <div className="pagehead">
             <div>
               <h1>{page === 'overview' ? '网关总览' : pages[page]}</h1>
-              <p className="sub">
-                {updated ? '上次成功刷新 ' + updated + ' · 每 5 秒轮询' : '正在读取网关状态'}
-              </p>
+              {page !== 'access' && (
+                <p className="sub">
+                  {updated ? '上次成功刷新 ' + updated + ' · 每 5 秒轮询' : '正在读取网关状态'}
+                </p>
+              )}
             </div>
-            <button onClick={refresh}>
-              <Icon name="refresh" size={15} />
-              刷新状态
-            </button>
+            {page !== 'access' && (
+              <button onClick={refresh}>
+                <Icon name="refresh" size={15} />
+                刷新状态
+              </button>
+            )}
           </div>
           {error && (
             <div role="alert" className="error">
@@ -945,7 +979,13 @@ function App() {
               {state && '。当前显示上次成功读取的数据。'}
             </div>
           )}
-          {configError && (
+          {page === 'access' &&
+            (can('access.manage') ? (
+              <Access api={api} refreshUser={refresh} />
+            ) : (
+              <p className="card empty">当前账号无权管理账号与角色</p>
+            ))}
+          {configError && page !== 'access' && (
             <div role="alert" className="error">
               配置源不可用 · {configError}
             </div>
@@ -1003,7 +1043,8 @@ function App() {
                       globalPrefix={state.route_prefix}
                       routes={routes}
                       selected={view.service}
-                      change={writable && startChange}
+                      change={writable && can('routes.publish') && startChange}
+                      manageCases={writable && can('cases.manage')}
                     />
                   )}
                   <ConfigInfo state={state} collapsible />
@@ -1013,7 +1054,7 @@ function App() {
                 <Services
                   inventory={inventory}
                   nodes={nodes}
-                  canWrite={writable}
+                  canWrite={writable && can('services.control')}
                   configError={configError}
                   control={(operation, service, instanceID, weight) => {
                     setNotice('')
@@ -1026,7 +1067,7 @@ function App() {
                       version: state.version,
                     })
                   }}
-                  create={(name) => startChange('create', null, name)}
+                  create={writable && can('routes.publish') && ((name) => startChange('create', null, name))}
                   openRoutes={(name) => {
                     window.location.hash = 'routes?service=' + encodeURIComponent(name)
                   }}
@@ -1085,7 +1126,11 @@ function App() {
                 ) : (
                   <HistoryPage
                     history={history}
-                    rollback={writable && ((record) => setDraft({ record, version: state.version }))}
+                    rollback={
+                      writable &&
+                      can('config.rollback') &&
+                      ((record) => setDraft({ record, version: state.version }))
+                    }
                   />
                 ))}
               {draft && (
@@ -1109,4 +1154,46 @@ function App() {
   )
 }
 
-createRoot(document.getElementById('root')).render(<App />)
+function Session() {
+  const channel = useRef(null)
+  const [user, setUser] = useState(undefined)
+  function changeUser(next) {
+    setUser(next)
+    channel.current?.postMessage('changed')
+  }
+  const [error, setError] = useState('')
+  useEffect(() => {
+    if (window.BroadcastChannel) {
+      channel.current = new BroadcastChannel('gateway-admin-session')
+      channel.current.onmessage = () => location.reload()
+    }
+    const ended = () => setUser(null)
+    window.addEventListener('session-ended', ended)
+    api('session')
+      .then(setUser)
+      .catch((e) => {
+        if (e.status === 401) ended()
+        else setError(e.message)
+      })
+    return () => {
+      channel.current?.close()
+      window.removeEventListener('session-ended', ended)
+    }
+  }, [])
+  if (error)
+    return (
+      <div className="login-screen">
+        <div className="card login-form">
+          <p role="alert">{error}</p>
+          <button onClick={() => location.reload()}>重试</button>
+        </div>
+      </div>
+    )
+  if (user === undefined) return <div className="login-screen">正在读取登录状态…</div>
+  return user ? (
+    <App key={user.name} initialUser={user} signedOut={() => changeUser(null)} />
+  ) : (
+    <Login api={api} signedIn={changeUser} />
+  )
+}
+createRoot(document.getElementById('root')).render(<Session />)

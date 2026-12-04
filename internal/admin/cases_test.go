@@ -51,7 +51,7 @@ func TestCaseEndpointsReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := (Console{Store: s, Operator: "admin", Password: "admin", Viewer: "view", ViewerPassword: "view"}).Handler()
+	h := (Console{Store: s, Identity: testIdentity(t, "admin", "admin", "view", "view")}).Handler()
 	request := func(user, path, body string, code int) string {
 		t.Helper()
 		req := httptest.NewRequest("POST", "/api/cases/"+path, strings.NewReader(body))

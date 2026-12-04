@@ -21,7 +21,7 @@ func TestStaticIsReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	h := Console{Store: store, Operator: "ops", Password: "secret"}.Handler()
+	h := Console{Store: store, Identity: testIdentity(t, "ops", "secret", "viewer", "")}.Handler()
 	for _, tc := range []struct {
 		method, path string
 		code         int
@@ -41,7 +41,7 @@ func TestStaticIsReadOnly(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
-	if w.Code != 401 {
+	if w.Code != 200 {
 		t.Fatal(w.Code)
 	}
 }

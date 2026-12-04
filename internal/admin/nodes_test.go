@@ -43,7 +43,7 @@ func TestNodeConfirmationUsesEachRunningSnapshot(t *testing.T) {
 	}
 }
 func TestReadOnlyAccount(t *testing.T) {
-	h := (Console{Operator: "ops", Password: "write", Viewer: "viewer", ViewerPassword: "read"}).Handler()
+	h := (Console{Identity: testIdentity(t, "ops", "write", "viewer", "read")}).Handler()
 	for _, path := range []string{"/api/preview", "/api/publish", "/api/rollback"} {
 		req := httptest.NewRequest("POST", path, nil)
 		req.SetBasicAuth("viewer", "read")
@@ -64,7 +64,7 @@ func TestConfigReadFailureStillShowsLiveNodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	console := Console{Store: &Store{path: t.TempDir() + "/missing.yaml"}, Operator: "ops", Password: "test", Nodes: targets}
+	console := Console{Store: &Store{path: t.TempDir() + "/missing.yaml"}, Identity: testIdentity(t, "ops", "test", "viewer", ""), Nodes: targets}
 	req := httptest.NewRequest("GET", "/api/state", nil)
 	req.SetBasicAuth("ops", "test")
 	w := httptest.NewRecorder()

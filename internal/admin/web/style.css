@@ -1369,3 +1369,76 @@ dialog .diff {
     grid-template-columns: 1fr;
   }
 }
+
+.login-screen {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 18px;
+}
+.login-form {
+  display: grid;
+  width: min(100%, 370px);
+  gap: 18px;
+  padding: 32px;
+}
+.login-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 650;
+  color: var(--blue);
+}
+.login-form h1 {
+  font-size: 25px;
+}
+.login-form label {
+  display: grid;
+  gap: 5px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.login-form input {
+  min-width: 0;
+  padding: 10px;
+}
+.login-form button {
+  min-height: 40px;
+}
+.account-bar {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  overflow-wrap: anywhere;
+}
+.account-bar button {
+  padding: 4px 9px;
+}
+.account-bar .user-role {
+  color: var(--muted);
+}
+.access-panel .segment button {
+  padding: 6px 10px;
+}
+dialog .access-grants {
+  padding: 10px 0;
+}
+.access-grants legend {
+  font-weight: 600;
+}
+@media (max-width: 640px) {
+  .topbar:has(.account-bar) {
+    height: auto;
+    min-height: 42px;
+    padding-block: 6px;
+  }
+  .topbar:has(.account-bar) > div:first-child {
+    display: none;
+  }
+  .topbar .account-bar {
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .account-bar button {
+    margin-left: auto;
+  }
+}

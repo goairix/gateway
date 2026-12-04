@@ -39,3 +39,7 @@ go.work.sum
 .claude
 .agents
 .codex
+
+# Local gateway-admin credentials
+gateway-admin-accounts.json
+gateway-admin-accounts.json.lock
