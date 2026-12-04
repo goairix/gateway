@@ -20,11 +20,16 @@ func NewRoundRobin() *RoundRobin {
 
 // Select 按轮询顺序从实例列表中选择一个实例
 func (r *RoundRobin) Select(instances []discovery.ServiceInstance, req *http.Request) (*discovery.ServiceInstance, error) {
-	if len(instances) == 0 {
+	return r.SelectSnapshot(discovery.ViewInstances(instances), req)
+}
+
+// SelectSnapshot 从只读快照中选择实例。
+func (r *RoundRobin) SelectSnapshot(instances discovery.InstanceSnapshot, req *http.Request) (*discovery.ServiceInstance, error) {
+	if instances.Len() == 0 {
 		return nil, errors.New("没有可用的服务实例")
 	}
 	// 原子递增计数器，对实例数量取模得到索引
 	idx := r.counter.Add(1) - 1
-	selected := instances[idx%uint64(len(instances))]
+	selected := instances.Instance(int(idx % uint64(instances.Len())))
 	return &selected, nil
 }

@@ -83,12 +83,13 @@ func (tb *tokenBucket) allow() bool {
 
 // rateLimiter 限流器，维护所有路由+IP 组合的限流实例
 type rateLimiter struct {
-	mu         sync.Mutex
-	limiters   map[string]limiter
-	lastAccess map[string]time.Time // 每个 key 的最后访问时间
-	qps        int
-	routeName  string
-	algorithm  string // "sliding_window" | "token_bucket"
+	mu          sync.Mutex
+	limiters    map[string]limiter
+	lastAccess  map[string]time.Time // 每个 key 的最后访问时间
+	nextCleanup time.Time
+	qps         int
+	routeName   string
+	algorithm   string // "sliding_window" | "token_bucket"
 }
 
 // newRateLimiter 创建新的限流器实例
@@ -97,15 +98,14 @@ func newRateLimiter(globalCfg config.RateLimitConfig, routeCfg config.RouteRateL
 	if algorithm == "" {
 		algorithm = "sliding_window"
 	}
-	rl := &rateLimiter{
-		limiters:   make(map[string]limiter),
-		lastAccess: make(map[string]time.Time),
-		qps:        routeCfg.QPS,
-		routeName:  routeName,
-		algorithm:  algorithm,
+	return &rateLimiter{
+		nextCleanup: time.Now().Add(5 * time.Minute),
+		limiters:    make(map[string]limiter),
+		lastAccess:  make(map[string]time.Time),
+		qps:         routeCfg.QPS,
+		routeName:   routeName,
+		algorithm:   algorithm,
 	}
-	go rl.cleanup()
-	return rl
 }
 
 // getLimiter 获取或创建指定键对应的限流器
@@ -113,8 +113,18 @@ func (rl *rateLimiter) getLimiter(key string) limiter {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
+	now := time.Now()
+	if !now.Before(rl.nextCleanup) {
+		for k, last := range rl.lastAccess {
+			if now.Sub(last) > 10*time.Minute {
+				delete(rl.limiters, k)
+				delete(rl.lastAccess, k)
+			}
+		}
+		rl.nextCleanup = now.Add(5 * time.Minute)
+	}
+	rl.lastAccess[key] = now
 	if l, ok := rl.limiters[key]; ok {
-		rl.lastAccess[key] = time.Now()
 		return l
 	}
 
@@ -125,7 +135,7 @@ func (rl *rateLimiter) getLimiter(key string) limiter {
 			tokens:     float64(rl.qps),
 			maxTokens:  float64(rl.qps),
 			refillRate: float64(rl.qps),
-			lastRefill: time.Now(),
+			lastRefill: now,
 		}
 	default:
 		// 默认使用滑动窗口
@@ -135,26 +145,7 @@ func (rl *rateLimiter) getLimiter(key string) limiter {
 		}
 	}
 	rl.limiters[key] = l
-	rl.lastAccess[key] = time.Now()
 	return l
-}
-
-// cleanup 定期清理长时间未访问的限流器，防止内存泄漏
-func (rl *rateLimiter) cleanup() {
-	ticker := time.NewTicker(5 * time.Minute)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		rl.mu.Lock()
-		now := time.Now()
-		for key, last := range rl.lastAccess {
-			if now.Sub(last) > 10*time.Minute {
-				delete(rl.limiters, key)
-				delete(rl.lastAccess, key)
-			}
-		}
-		rl.mu.Unlock()
-	}
 }
 
 // buildKey 根据路由名称和客户端 IP 构造限流键

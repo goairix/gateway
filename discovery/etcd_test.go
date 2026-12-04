@@ -2,8 +2,11 @@ package discovery
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/goairix/gateway/pkg/logger"
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -89,11 +92,11 @@ func TestEtcdDiscovery_parseValue_InvalidJSON(t *testing.T) {
 
 func TestEtcdDiscovery_GetInstances_FromCache(t *testing.T) {
 	d := &EtcdDiscovery{
-		instances: map[string][]ServiceInstance{
-			"user-svc": {
+		instances: map[string]serviceInstances{
+			"user-svc": newServiceInstances([]ServiceInstance{
 				{ID: "inst-1", Name: "user-svc", Host: "10.0.0.1", Port: 8081, Weight: 1, Status: StatusUp},
 				{ID: "inst-2", Name: "user-svc", Host: "10.0.0.2", Port: 8082, Weight: 2, Status: StatusUp},
-			},
+			}),
 		},
 	}
 
@@ -111,7 +114,7 @@ func TestEtcdDiscovery_GetInstances_FromCache(t *testing.T) {
 
 func TestEtcdDiscovery_GetInstances_NotFound(t *testing.T) {
 	d := &EtcdDiscovery{
-		instances: make(map[string][]ServiceInstance),
+		instances: make(map[string]serviceInstances),
 	}
 
 	_, err := d.GetInstances("unknown-svc")
@@ -122,10 +125,10 @@ func TestEtcdDiscovery_GetInstances_NotFound(t *testing.T) {
 
 func TestEtcdDiscovery_GetInstances_ReturnsCopy(t *testing.T) {
 	d := &EtcdDiscovery{
-		instances: map[string][]ServiceInstance{
-			"svc": {
+		instances: map[string]serviceInstances{
+			"svc": newServiceInstances([]ServiceInstance{
 				{ID: "1", Name: "svc", Host: "10.0.0.1", Port: 8080, Status: StatusUp, Metadata: map[string]string{"k": "v"}},
-			},
+			}),
 		},
 	}
 
@@ -145,7 +148,7 @@ func TestEtcdDiscovery_GetInstances_ReturnsCopy(t *testing.T) {
 func TestEtcdDiscovery_handleEvent_Put(t *testing.T) {
 	d := &EtcdDiscovery{
 		prefix:    "/services/",
-		instances: make(map[string][]ServiceInstance),
+		instances: make(map[string]serviceInstances),
 	}
 
 	d.handleEvent(context.Background(), &clientv3.Event{
@@ -171,10 +174,10 @@ func TestEtcdDiscovery_handleEvent_Put(t *testing.T) {
 func TestEtcdDiscovery_handleEvent_PutUpdate(t *testing.T) {
 	d := &EtcdDiscovery{
 		prefix: "/services/",
-		instances: map[string][]ServiceInstance{
-			"user-svc": {
+		instances: map[string]serviceInstances{
+			"user-svc": newServiceInstances([]ServiceInstance{
 				{ID: "inst-1", Name: "user-svc", Host: "10.0.0.1", Port: 8081, Weight: 1, Status: StatusUp},
-			},
+			}),
 		},
 	}
 
@@ -198,11 +201,11 @@ func TestEtcdDiscovery_handleEvent_PutUpdate(t *testing.T) {
 func TestEtcdDiscovery_handleEvent_Delete(t *testing.T) {
 	d := &EtcdDiscovery{
 		prefix: "/services/",
-		instances: map[string][]ServiceInstance{
-			"user-svc": {
+		instances: map[string]serviceInstances{
+			"user-svc": newServiceInstances([]ServiceInstance{
 				{ID: "inst-1", Name: "user-svc", Host: "10.0.0.1", Port: 8081, Status: StatusUp},
 				{ID: "inst-2", Name: "user-svc", Host: "10.0.0.2", Port: 8082, Status: StatusUp},
-			},
+			}),
 		},
 	}
 
@@ -225,10 +228,10 @@ func TestEtcdDiscovery_handleEvent_Delete(t *testing.T) {
 func TestEtcdDiscovery_handleEvent_DeleteLast(t *testing.T) {
 	d := &EtcdDiscovery{
 		prefix: "/services/",
-		instances: map[string][]ServiceInstance{
-			"user-svc": {
+		instances: map[string]serviceInstances{
+			"user-svc": newServiceInstances([]ServiceInstance{
 				{ID: "inst-1", Name: "user-svc", Host: "10.0.0.1", Port: 8081, Status: StatusUp},
-			},
+			}),
 		},
 	}
 
@@ -247,11 +250,11 @@ func TestEtcdDiscovery_handleEvent_DeleteLast(t *testing.T) {
 
 func TestEtcdDiscovery_GetInstances_FiltersNonUpStatus(t *testing.T) {
 	d := &EtcdDiscovery{
-		instances: map[string][]ServiceInstance{
-			"user-svc": {
+		instances: map[string]serviceInstances{
+			"user-svc": newServiceInstances([]ServiceInstance{
 				{ID: "inst-1", Name: "user-svc", Host: "10.0.0.1", Port: 8081, Status: StatusUp},
 				{ID: "inst-2", Name: "user-svc", Host: "10.0.0.2", Port: 8082, Status: StatusDown},
-			},
+			}),
 		},
 	}
 
@@ -269,10 +272,10 @@ func TestEtcdDiscovery_GetInstances_FiltersNonUpStatus(t *testing.T) {
 
 func TestEtcdDiscovery_GetInstances_AllDown(t *testing.T) {
 	d := &EtcdDiscovery{
-		instances: map[string][]ServiceInstance{
-			"user-svc": {
+		instances: map[string]serviceInstances{
+			"user-svc": newServiceInstances([]ServiceInstance{
 				{ID: "inst-1", Name: "user-svc", Host: "10.0.0.1", Port: 8081, Status: StatusDown},
-			},
+			}),
 		},
 	}
 
@@ -298,10 +301,10 @@ func TestEtcdDiscovery_parseValue_EmptyStatusDefaultsToUp(t *testing.T) {
 func TestEtcdDiscovery_handleEvent_StatusChange(t *testing.T) {
 	d := &EtcdDiscovery{
 		prefix: "/services/",
-		instances: map[string][]ServiceInstance{
-			"user-svc": {
+		instances: map[string]serviceInstances{
+			"user-svc": newServiceInstances([]ServiceInstance{
 				{ID: "inst-1", Name: "user-svc", Host: "10.0.0.1", Port: 8081, Status: StatusUp},
-			},
+			}),
 		},
 	}
 
@@ -318,5 +321,123 @@ func TestEtcdDiscovery_handleEvent_StatusChange(t *testing.T) {
 	_, err := d.GetInstances("user-svc")
 	if err == nil {
 		t.Fatal("expected error when instance is down, got nil")
+	}
+}
+
+func TestEtcdDiscovery_SnapshotSurvivesChanges(t *testing.T) {
+	d := &EtcdDiscovery{prefix: "/services/", instances: make(map[string]serviceInstances)}
+	key := []byte("/services/svc/a")
+	event := &clientv3.Event{Type: clientv3.EventTypePut, Kv: &mvccpb.KeyValue{
+		Key: key, Value: []byte(`{"host":"first","weight":2,"metadata":{"zone":"north"}}`),
+	}}
+	d.handleEvent(t.Context(), event)
+	snapshot, err := d.GetSnapshot("svc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := snapshot.Instance(0)
+	inst.Metadata["zone"] = "changed"
+	event.Kv.Value = []byte(`{"host":"second","metadata":{"zone":"east"}}`)
+	d.handleEvent(t.Context(), event)
+	updated, err := d.GetSnapshot("svc")
+	if err != nil || updated.Instance(0).Host != "second" {
+		t.Fatalf("updated snapshot = %v, %v", updated, err)
+	}
+	event.Type = clientv3.EventTypeDelete
+	d.handleEvent(t.Context(), event)
+	if _, err := d.GetSnapshot("svc"); err == nil {
+		t.Fatal("snapshot still available after deleting last instance")
+	}
+	old := snapshot.Instance(0)
+	if snapshot.Len() != 1 || snapshot.ID(0) != "a" || snapshot.Weight(0) != 2 || old.Host != "first" || old.Metadata["zone"] != "north" {
+		t.Fatalf("previous snapshot changed: %+v", old)
+	}
+}
+
+func TestEtcdDiscovery_ConcurrentSnapshotReads(t *testing.T) {
+	d := &EtcdDiscovery{prefix: "/services/", instances: make(map[string]serviceInstances)}
+	event := &clientv3.Event{Type: clientv3.EventTypePut, Kv: &mvccpb.KeyValue{
+		Key: []byte("/services/svc/a"), Value: []byte(`{"host":"east","metadata":{"zone":"east"}}`),
+	}}
+	d.handleEvent(t.Context(), event)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 100 {
+			zone := strconv.Itoa(i)
+			event.Kv.Value = []byte(fmt.Sprintf(`{"host":%q,"metadata":{"zone":%q}}`, zone, zone))
+			d.handleEvent(t.Context(), event)
+		}
+	}()
+	defer func() { <-done }()
+	for range 100 {
+		snapshot, err := d.GetSnapshot("svc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		inst := snapshot.Instance(0)
+		if inst.Host != inst.Metadata["zone"] {
+			t.Fatalf("mixed snapshot generations: %+v", inst)
+		}
+		inst.Metadata["zone"] = "changed"
+	}
+}
+
+type snapshotKV struct {
+	clientv3.KV
+	response *clientv3.GetResponse
+}
+
+func (kv snapshotKV) Get(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+	return kv.response, nil
+}
+
+func TestEtcdDiscovery_SnapshotReload(t *testing.T) {
+	client := clientv3.NewCtxClient(t.Context())
+	client.KV = snapshotKV{response: &clientv3.GetResponse{Kvs: []*mvccpb.KeyValue{
+		{Key: []byte("/services/new/a"), Value: []byte(`{"status":"down"}`)},
+		{Key: []byte("/services/new/b"), Value: []byte(`{"host":"second"}`)},
+	}}}
+	d := &EtcdDiscovery{client: client, prefix: "/services/", instances: map[string]serviceInstances{
+		"removed": newServiceInstances([]ServiceInstance{{ID: "old", Status: StatusUp}}),
+	}}
+	if err := d.loadAll(t.Context(), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.GetSnapshot("removed"); err == nil {
+		t.Fatal("removed service still present")
+	}
+	got, err := d.GetSnapshot("new")
+	if err != nil || got.Len() != 1 || got.ID(0) != "b" {
+		t.Fatalf("reloaded snapshot = %v, %v", got, err)
+	}
+}
+
+func BenchmarkEtcdDiscoveryLookup(b *testing.B) {
+	for _, size := range []int{1, 16, 64} {
+		instances := make([]ServiceInstance, size)
+		for i := range instances {
+			instances[i] = ServiceInstance{ID: strconv.Itoa(i), Status: StatusUp, Metadata: map[string]string{"zone": "east", "version": "v1"}}
+		}
+		d := &EtcdDiscovery{instances: map[string]serviceInstances{"svc": newServiceInstances(instances)}}
+		b.Run(fmt.Sprintf("GetInstances/%d", size), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_, err := d.GetInstances("svc")
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("GetSnapshot/%d", size), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				snapshot, err := d.GetSnapshot("svc")
+				if err != nil {
+					b.Fatal(err)
+				}
+				_ = snapshot.Instance(snapshot.Len() - 1)
+			}
+		})
 	}
 }

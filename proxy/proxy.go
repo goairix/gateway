@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
@@ -28,10 +29,15 @@ func NewDispatcher() *Dispatcher {
 func (d *Dispatcher) Forward(w http.ResponseWriter, r *http.Request, route *config.RouteConfig, instance *discovery.ServiceInstance) {
 	switch RequestProtocol(r, route.Type) {
 	case "ws":
-		d.wsProxy.forward(w, r, instance, route.StripPrefix, route.Prefix)
+		d.wsProxy.forward(w, r, instance, route.StripPrefix, route.Prefix, route.WebSocket)
 	case "sse":
 		d.sseProxy.forward(w, r, instance, route.StripPrefix, route.Prefix, route.SSE)
 	default:
+		if route.Timeout > 0 {
+			ctx, cancel := context.WithTimeout(r.Context(), route.Timeout)
+			defer cancel()
+			r = r.WithContext(ctx)
+		}
 		d.httpProxy.Forward(w, r, instance, route.StripPrefix, route.Prefix)
 	}
 }

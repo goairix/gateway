@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/goairix/gateway/discovery"
@@ -81,5 +82,28 @@ func TestHTTPProxy_StripPrefix(t *testing.T) {
 	// 验证后端收到的路径为 /123
 	if receivedPath != "/123" {
 		t.Errorf("期望后端收到路径 %q，实际得到 %q", "/123", receivedPath)
+	}
+}
+
+type smallResponseTransport struct{}
+
+func (smallResponseTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok")), ContentLength: 2}, nil
+}
+
+func BenchmarkHTTPProxySmallResponse(b *testing.B) {
+	original := http.DefaultTransport
+	http.DefaultTransport = smallResponseTransport{}
+	b.Cleanup(func() { http.DefaultTransport = original })
+	p := NewHTTPProxy()
+	instance := &discovery.ServiceInstance{Host: "backend", Port: 80}
+	r := httptest.NewRequest("GET", "/small", nil)
+	b.ReportAllocs()
+	for b.Loop() {
+		w := httptest.NewRecorder()
+		p.Forward(w, r, instance, false, "")
+		if w.Code != 200 || w.Body.Len() != 2 {
+			b.Fatal(w)
+		}
 	}
 }

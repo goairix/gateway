@@ -24,6 +24,8 @@ type Server struct {
 	discovery  discovery.Discovery
 	handler    atomic.Value // 存储 http.Handler
 	healthPath string
+	dispatcher *proxy.Dispatcher
+	leastConn  *loadbalancer.LeastConn
 }
 
 // New 创建网关服务器，组装完整的请求处理管线
@@ -32,6 +34,8 @@ func New(cfg *config.Config, disc discovery.Discovery) *Server {
 		cfg:        cfg,
 		discovery:  disc,
 		healthPath: cfg.Health.Path,
+		dispatcher: proxy.NewDispatcher(),
+		leastConn:  loadbalancer.NewLeastConn(),
 	}
 
 	h := s.buildHandler(cfg)
@@ -85,55 +89,19 @@ func (s *Server) Reload(newCfg *config.Config) {
 // buildHandler 根据配置构建完整的请求处理管线
 func (s *Server) buildHandler(cfg *config.Config) http.Handler {
 	r := router.New(cfg.Routes)
-	dispatcher := proxy.NewDispatcher()
-	balancers := buildBalancers(cfg.Routes)
-	disc := s.discovery
-
-	// 核心处理器：路由匹配 → 后置中间件 → 代理转发
+	lookup := snapshotLookup(s.discovery)
+	handlers := make(map[*config.RouteConfig]http.Handler, len(cfg.Routes))
+	for route := range r.Routes {
+		handlers[route] = s.routeHandler(cfg, route, lookup)
+	}
 	coreHandler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		route, matched := r.Match(req)
 		if !matched {
 			http.NotFound(w, req)
 			return
 		}
-
 		req.Pattern = route.Prefix
-
-		// 灰度决策
-		serviceName := router.ResolveCanary(route.Canary, route.Service, req)
-
-		// 获取服务实例
-		instances, err := disc.GetInstances(serviceName)
-		if err != nil || len(instances) == 0 {
-			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
-			return
-		}
-
-		// 负载均衡选择实例
-		balancer := balancers[route.Name]
-		instance, err := balancer.Select(instances, req)
-		if err != nil {
-			http.Error(w, "no available instance", http.StatusServiceUnavailable)
-			return
-		}
-
-		// 请求体大小限制（WebSocket 和 SSE 跳过）
-		if route.Type != "websocket" && route.Type != "sse" {
-			maxSize := cfg.Server.MaxRequestBodySize
-			if route.MaxRequestBodySize != nil {
-				maxSize = *route.MaxRequestBodySize
-			}
-			if maxSize > 0 {
-				req.Body = http.MaxBytesReader(w, req.Body, maxSize)
-			}
-		}
-
-		// 应用后置中间件
-		postRoute := buildPostRouteMiddleware(cfg, route)
-		finalHandler := postRoute(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			dispatcher.Forward(w, req, route, instance)
-		}))
-		finalHandler.ServeHTTP(w, req)
+		handlers[route].ServeHTTP(w, req)
 	})
 
 	// 构建前置中间件链
@@ -146,7 +114,7 @@ func (s *Server) buildHandler(cfg *config.Config) http.Handler {
 	)
 
 	// 健康检查端点绕过中间件
-	checkers := buildHealthCheckers(cfg, disc)
+	checkers := buildHealthCheckers(cfg, s.discovery)
 	mux := http.NewServeMux()
 	mux.HandleFunc(s.healthPath, health.Handler(checkers...))
 	var handler http.Handler = preRoute(coreHandler)
@@ -175,24 +143,85 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return s.httpServer.Shutdown(ctx)
 }
 
-// buildBalancers 为每条路由创建对应的负载均衡器
-func buildBalancers(routes []config.RouteConfig) map[string]loadbalancer.Balancer {
-	balancers := make(map[string]loadbalancer.Balancer, len(routes))
-	for _, route := range routes {
-		switch route.LoadBalancer {
-		case "weighted":
-			balancers[route.Name] = loadbalancer.NewWeightedRoundRobin()
-		case "random":
-			balancers[route.Name] = loadbalancer.NewRandom()
-		case "ip_hash":
-			balancers[route.Name] = loadbalancer.NewIPHash()
-		case "least_conn":
-			balancers[route.Name] = loadbalancer.NewLeastConn()
-		default:
-			balancers[route.Name] = loadbalancer.NewRoundRobin()
+type lookupInstances func(string) (discovery.InstanceSnapshot, error)
+
+func snapshotLookup(disc discovery.Discovery) lookupInstances {
+	if source, ok := disc.(interface {
+		GetSnapshot(string) (discovery.InstanceSnapshot, error)
+	}); ok {
+		return source.GetSnapshot
+	}
+	return func(name string) (discovery.InstanceSnapshot, error) {
+		instances, err := disc.GetInstances(name)
+		return discovery.ViewInstances(instances), err
+	}
+}
+
+type snapshotBalancer interface {
+	SelectSnapshot(discovery.InstanceSnapshot, *http.Request) (*discovery.ServiceInstance, error)
+}
+
+func (s *Server) routeBalancer(strategy string) snapshotBalancer {
+	switch strategy {
+	case "weighted":
+		return loadbalancer.NewWeightedRoundRobin()
+	case "random":
+		return loadbalancer.NewRandom()
+	case "ip_hash":
+		return loadbalancer.NewIPHash()
+	case "least_conn":
+		return s.leastConn
+	default:
+		return loadbalancer.NewRoundRobin()
+	}
+}
+
+type selectedInstanceKey struct{}
+
+func (s *Server) routeHandler(cfg *config.Config, route *config.RouteConfig, lookup lookupInstances) http.Handler {
+	balancer := s.routeBalancer(route.LoadBalancer)
+	forward := func(w http.ResponseWriter, req *http.Request, instance *discovery.ServiceInstance) {
+		s.dispatcher.Forward(w, req, route, instance)
+	}
+	if wrap := buildPostRouteMiddleware(cfg, route); wrap != nil {
+		// 保留先选实例、再执行鉴权和重写的顺序；处理链只在配置变更时构建。
+		next := wrap(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			s.dispatcher.Forward(w, req, route, req.Context().Value(selectedInstanceKey{}).(*discovery.ServiceInstance))
+		}))
+		forward = func(w http.ResponseWriter, req *http.Request, instance *discovery.ServiceInstance) {
+			next.ServeHTTP(w, req.WithContext(context.WithValue(req.Context(), selectedInstanceKey{}, instance)))
 		}
 	}
-	return balancers
+	maxSize := cfg.Server.MaxRequestBodySize
+	if route.MaxRequestBodySize != nil {
+		maxSize = *route.MaxRequestBodySize
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		serviceName := router.ResolveCanary(route.Canary, route.Service, req)
+		instances, err := lookup(serviceName)
+		if err != nil || instances.Len() == 0 {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var instance *discovery.ServiceInstance
+		if lc, ok := balancer.(*loadbalancer.LeastConn); ok {
+			var release func()
+			instance, release, err = lc.Acquire(serviceName, instances)
+			if err == nil {
+				defer release()
+			}
+		} else {
+			instance, err = balancer.SelectSnapshot(instances, req)
+		}
+		if err != nil {
+			http.Error(w, "no available instance", http.StatusServiceUnavailable)
+			return
+		}
+		if route.Type != "websocket" && route.Type != "sse" && maxSize > 0 {
+			req.Body = http.MaxBytesReader(w, req.Body, maxSize)
+		}
+		forward(w, req, instance)
+	})
 }
 
 // buildPostRouteMiddleware 构建路由级后置中间件链
@@ -228,7 +257,7 @@ func buildPostRouteMiddleware(cfg *config.Config, route *config.RouteConfig) mid
 	}
 
 	if len(mws) == 0 {
-		return func(next http.Handler) http.Handler { return next }
+		return nil
 	}
 	return middleware.Chain(mws...)
 }

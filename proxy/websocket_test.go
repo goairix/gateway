@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -276,5 +277,106 @@ func TestFilterWebSocketHeaders(t *testing.T) {
 	dst := filterWebSocketHeaders(src)
 	if dst.Get("X-Local") != "" || dst.Get("Connection") != "" || dst.Get("Authorization") != "Bearer test" || src.Get("X-Local") != "hop" {
 		t.Fatal("后端握手必须过滤逐跳请求头并保留原请求")
+	}
+}
+
+func TestDispatcherWebSocketDisconnect(t *testing.T) {
+	for _, disconnect := range []string{"client", "backend"} {
+		t.Run(disconnect, func(t *testing.T) {
+			accepted := make(chan *websocket.Conn, 1)
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err == nil {
+					accepted <- conn
+				}
+			}))
+			defer backend.Close()
+			host, port := parseHostPort(t, backend.URL)
+			instance := &discovery.ServiceInstance{Host: host, Port: port}
+			d := NewDispatcher()
+			done := make(chan struct{})
+			route := &config.RouteConfig{Prefix: "/ws", Timeout: time.Nanosecond, WebSocket: &config.WebSocketConfig{MaxConnections: 1}}
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				d.Forward(w, r, route, instance)
+				close(done)
+			}))
+			defer gateway.Close()
+			client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gateway.URL, "http")+"/ws", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			var upstream *websocket.Conn
+			select {
+			case upstream = <-accepted:
+			case <-time.After(2 * time.Second):
+				t.Fatal("backend handshake timed out")
+			}
+			defer upstream.Close()
+			if disconnect == "client" {
+				client.Close()
+			} else {
+				upstream.Close()
+			}
+			// 另一端不读取关闭帧，也不回应关闭握手。
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("idle peer kept the proxy handler alive")
+			}
+			if len(d.wsProxy.active) != 0 {
+				t.Fatal("connection slot still reserved")
+			}
+		})
+	}
+}
+
+func TestWebSocketRouteCapacity(t *testing.T) {
+	p := NewWebSocketProxy()
+	// 热更新前接入的无限额连接计入新限额。
+	if _, ok := p.acquire("/a", nil); !ok {
+		t.Fatal("unlimited slot rejected")
+	}
+	cfg := &config.WebSocketConfig{MaxConnections: 3, Heartbeat: time.Second}
+	var granted atomic.Int32
+	var workers sync.WaitGroup
+	for range 30 {
+		workers.Go(func() {
+			if interval, ok := p.acquire("/a", cfg); ok {
+				if interval != cfg.Heartbeat {
+					t.Errorf("heartbeat = %s", interval)
+				}
+				granted.Add(1)
+			}
+		})
+	}
+	workers.Wait()
+	if granted.Load() != 2 {
+		t.Fatalf("granted %d extra slots", granted.Load())
+	}
+	if _, ok := p.acquire("/b", cfg); !ok {
+		t.Fatal("one route consumed another route's limit")
+	}
+}
+
+func TestDispatcherWebSocketHeartbeatClosesSilentClient(t *testing.T) {
+	backend, instance := newEchoBackend(t)
+	defer backend.Close()
+	d := NewDispatcher()
+	done := make(chan struct{})
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		d.Forward(w, r, &config.RouteConfig{Prefix: "/ws", WebSocket: &config.WebSocketConfig{Heartbeat: 30 * time.Millisecond}}, instance)
+		close(done)
+	}))
+	defer gateway.Close()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gateway.URL, "http")+"/ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("missing first pong kept connection alive")
 	}
 }

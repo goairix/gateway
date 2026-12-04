@@ -4,70 +4,84 @@ import (
 	"errors"
 	"net/http"
 	"sync"
-	"sync/atomic"
 
 	"github.com/goairix/gateway/discovery"
 )
 
-// connCounter 记录单个实例的活跃连接数
-type connCounter struct {
-	count atomic.Int64
+type instanceKey struct {
+	service string
+	id      string
 }
 
-// LeastConn 最少连接数负载均衡策略
-// 将请求路由到当前活跃连接数最少的实例
+// LeastConn 将请求路由到当前活跃连接数最少的实例。
 type LeastConn struct {
 	mu       sync.Mutex
-	counters map[string]*connCounter // key 为实例 ID
+	counters map[instanceKey]int64
 }
 
-// NewLeastConn 创建一个新的最少连接数负载均衡器
+// NewLeastConn 创建最少连接负载均衡器。
 func NewLeastConn() *LeastConn {
-	return &LeastConn{
-		counters: make(map[string]*connCounter),
-	}
+	return &LeastConn{counters: make(map[instanceKey]int64)}
 }
 
-// getCounter 获取指定实例 ID 的连接计数器，不存在时自动创建
-func (lc *LeastConn) getCounter(id string) *connCounter {
+// IncrConn 增加 Select 所使用的实例连接计数。
+func (lc *LeastConn) IncrConn(id string) {
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
-	if _, ok := lc.counters[id]; !ok {
-		lc.counters[id] = &connCounter{}
-	}
-	return lc.counters[id]
+	lc.counters[instanceKey{id: id}]++
 }
 
-// IncrConn 增加指定实例的活跃连接数
-func (lc *LeastConn) IncrConn(id string) {
-	lc.getCounter(id).count.Add(1)
-}
-
-// DecrConn 减少指定实例的活跃连接数
+// DecrConn 减少 Select 所使用的实例连接计数。
 func (lc *LeastConn) DecrConn(id string) {
-	lc.getCounter(id).count.Add(-1)
+	lc.decrement(instanceKey{id: id})
 }
 
-// Select 选择当前活跃连接数最少的实例
+func (lc *LeastConn) decrement(key instanceKey) {
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	lc.counters[key]--
+	if lc.counters[key] == 0 {
+		delete(lc.counters, key)
+	}
+}
+
+// Select 按手动维护的连接计数选择实例。
 func (lc *LeastConn) Select(instances []discovery.ServiceInstance, req *http.Request) (*discovery.ServiceInstance, error) {
-	if len(instances) == 0 {
+	return lc.SelectSnapshot(discovery.ViewInstances(instances), req)
+}
+
+// SelectSnapshot 从只读快照中选择实例。
+func (lc *LeastConn) SelectSnapshot(instances discovery.InstanceSnapshot, req *http.Request) (*discovery.ServiceInstance, error) {
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	return lc.selectLocked("", instances)
+}
+
+// Acquire 在选择实例的同时计入活跃连接，调用方必须在请求完成时释放一次。
+func (lc *LeastConn) Acquire(service string, instances discovery.InstanceSnapshot) (*discovery.ServiceInstance, func(), error) {
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	inst, err := lc.selectLocked(service, instances)
+	if err != nil {
+		return nil, nil, err
+	}
+	key := instanceKey{service: service, id: inst.ID}
+	lc.counters[key]++
+	return inst, func() { lc.decrement(key) }, nil
+}
+
+func (lc *LeastConn) selectLocked(service string, instances discovery.InstanceSnapshot) (*discovery.ServiceInstance, error) {
+	if instances.Len() == 0 {
 		return nil, errors.New("没有可用的服务实例")
 	}
-
-	var best *discovery.ServiceInstance
-	var bestCount int64
-
-	for i := range instances {
-		inst := &instances[i]
-		counter := lc.getCounter(inst.ID)
-		count := counter.count.Load()
-
-		if best == nil || count < bestCount {
-			best = inst
-			bestCount = count
+	best := 0
+	bestCount := lc.counters[instanceKey{service, instances.ID(0)}]
+	for i := 1; i < instances.Len(); i++ {
+		count := lc.counters[instanceKey{service, instances.ID(i)}]
+		if count < bestCount {
+			best, bestCount = i, count
 		}
 	}
-
-	selected := *best
+	selected := instances.Instance(best)
 	return &selected, nil
 }

@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/goairix/gateway/config"
 )
@@ -124,5 +125,20 @@ func TestRateLimit_Disabled(t *testing.T) {
 		if w.Code != http.StatusOK {
 			t.Errorf("禁用限流时第 %d 个请求期望状态码 %d，实际 %d", i+1, http.StatusOK, w.Code)
 		}
+	}
+}
+
+func TestRateLimitExpiresIdleKeys(t *testing.T) {
+	rl := newRateLimiter(config.RateLimitConfig{}, config.RouteRateLimitConfig{QPS: 1}, "route")
+	rl.getLimiter("idle")
+	active := rl.getLimiter("active")
+	rl.lastAccess["idle"] = time.Now().Add(-11 * time.Minute)
+	rl.nextCleanup = time.Now()
+	if rl.getLimiter("active") != active {
+		t.Fatal("active limiter replaced")
+	}
+	_, exists := rl.lastAccess["idle"]
+	if exists || rl.limiters["idle"] != nil {
+		t.Fatal("idle limiter retained")
 	}
 }

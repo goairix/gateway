@@ -70,6 +70,7 @@ func (p *SSEProxy) forward(w http.ResponseWriter, r *http.Request, instance *dis
 
 	proxy := &httputil.ReverseProxy{
 		// FlushInterval = -1 表示每次写入后立即 Flush，专为 SSE/流式场景设计
+		BufferPool:    &proxyBuffers,
 		FlushInterval: -1,
 		Transport:     sseTransport,
 		Director: func(req *http.Request) {

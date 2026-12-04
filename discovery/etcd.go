@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,21 @@ type etcdInstance struct {
 	Metadata     map[string]string `json:"metadata,omitempty"`
 }
 
+type serviceInstances struct {
+	all []ServiceInstance
+	up  InstanceSnapshot
+}
+
+func newServiceInstances(all []ServiceInstance) serviceInstances {
+	up := make([]ServiceInstance, 0, len(all))
+	for _, inst := range all {
+		if inst.IsAvailable() {
+			up = append(up, inst)
+		}
+	}
+	return serviceInstances{all: all, up: ViewInstances(up)}
+}
+
 // EtcdDiscovery 基于 etcd 的服务发现实现
 type EtcdDiscovery struct {
 	client  *clientv3.Client
@@ -33,8 +49,8 @@ type EtcdDiscovery struct {
 	timeout time.Duration
 
 	mu        sync.RWMutex
-	instances map[string][]ServiceInstance // serviceName -> instances
-	available bool                         // etcd 是否可用
+	instances map[string]serviceInstances
+	available bool // etcd 是否可用
 
 	cancel context.CancelFunc // 用于停止所有 Watch goroutine
 	wg     sync.WaitGroup     // 等待 Watch goroutine 退出
@@ -72,7 +88,7 @@ func NewEtcdDiscovery(cfg *config.EtcdConfig) (*EtcdDiscovery, error) {
 		client:    client,
 		prefix:    prefix,
 		timeout:   timeout,
-		instances: make(map[string][]ServiceInstance),
+		instances: make(map[string]serviceInstances),
 		available: true,
 		cancel:    cancel,
 	}
@@ -88,10 +104,7 @@ func NewEtcdDiscovery(cfg *config.EtcdConfig) (*EtcdDiscovery, error) {
 	d.mu.RLock()
 	hasAvailable := false
 	for name, instances := range d.instances {
-		for _, inst := range instances {
-			if !inst.IsAvailable() {
-				continue
-			}
+		for _, inst := range instances.up.instances {
 			hasAvailable = true
 			logger.Info(ctx, "已注册服务实例",
 				logger.AddField("service", name),
@@ -144,8 +157,13 @@ func (d *EtcdDiscovery) loadAll(ctx context.Context, timeout time.Duration) erro
 		instances[serviceName] = append(instances[serviceName], inst)
 	}
 
+	services := make(map[string]serviceInstances, len(instances))
+	for name, all := range instances {
+		services[name] = newServiceInstances(all)
+	}
+
 	d.mu.Lock()
-	d.instances = instances
+	d.instances = services
 	d.mu.Unlock()
 
 	return nil
@@ -277,7 +295,7 @@ func (d *EtcdDiscovery) handleEvent(ctx context.Context, ev *clientv3.Event) {
 			return
 		}
 		// 更新或新增实例
-		instances := d.instances[serviceName]
+		instances := d.instances[serviceName].all
 		found := false
 		for i, existing := range instances {
 			if existing.ID == instanceID {
@@ -287,14 +305,14 @@ func (d *EtcdDiscovery) handleEvent(ctx context.Context, ev *clientv3.Event) {
 			}
 		}
 		if found {
-			d.instances[serviceName] = instances
+			d.instances[serviceName] = newServiceInstances(instances)
 			logger.Info(ctx, "服务实例已更新",
 				logger.AddField("service", serviceName),
 				logger.AddField("instance", instanceID),
 				logger.AddField("status", inst.Status),
 			)
 		} else {
-			d.instances[serviceName] = append(instances, inst)
+			d.instances[serviceName] = newServiceInstances(append(instances, inst))
 			logger.Info(ctx, "服务实例上线",
 				logger.AddField("service", serviceName),
 				logger.AddField("instance", instanceID),
@@ -305,10 +323,10 @@ func (d *EtcdDiscovery) handleEvent(ctx context.Context, ev *clientv3.Event) {
 
 	case clientv3.EventTypeDelete:
 		// 删除实例
-		instances := d.instances[serviceName]
+		instances := d.instances[serviceName].all
 		for i, existing := range instances {
 			if existing.ID == instanceID {
-				d.instances[serviceName] = append(instances[:i], instances[i+1:]...)
+				d.instances[serviceName] = newServiceInstances(slices.Delete(instances, i, i+1))
 				logger.Warn(ctx, "服务实例下线",
 					logger.AddField("service", serviceName),
 					logger.AddField("instance", instanceID),
@@ -317,41 +335,36 @@ func (d *EtcdDiscovery) handleEvent(ctx context.Context, ev *clientv3.Event) {
 			}
 		}
 		// 如果服务下没有实例了，删除整个 key
-		if len(d.instances[serviceName]) == 0 {
+		if len(d.instances[serviceName].all) == 0 {
 			delete(d.instances, serviceName)
 			logger.Warn(ctx, "服务无可用实例", logger.AddField("service", serviceName))
 		}
 	}
 }
 
-// GetInstances 获取指定服务名的可用实例（从本地缓存读取，过滤非 up 状态）
-func (d *EtcdDiscovery) GetInstances(serviceName string) ([]ServiceInstance, error) {
+// GetSnapshot 获取当前可用实例，注册信息变动时发布新快照。
+func (d *EtcdDiscovery) GetSnapshot(serviceName string) (InstanceSnapshot, error) {
 	d.mu.RLock()
-	defer d.mu.RUnlock()
-
-	instances, ok := d.instances[serviceName]
-	if !ok || len(instances) == 0 {
-		return nil, fmt.Errorf("服务 %q 未找到", serviceName)
+	service, ok := d.instances[serviceName]
+	d.mu.RUnlock()
+	if !ok {
+		return InstanceSnapshot{}, fmt.Errorf("服务 %q 未找到", serviceName)
 	}
-
-	// 返回深拷贝，仅包含可用实例
-	var result []ServiceInstance
-	for _, inst := range instances {
-		if !inst.IsAvailable() {
-			continue
-		}
-		cp := inst
-		if inst.Metadata != nil {
-			m := make(map[string]string, len(inst.Metadata))
-			for k, v := range inst.Metadata {
-				m[k] = v
-			}
-			cp.Metadata = m
-		}
-		result = append(result, cp)
+	if service.up.Len() == 0 {
+		return InstanceSnapshot{}, fmt.Errorf("服务 %q 无可用实例", serviceName)
 	}
-	if len(result) == 0 {
-		return nil, fmt.Errorf("服务 %q 无可用实例", serviceName)
+	return service.up, nil
+}
+
+// GetInstances 返回可用实例及其元数据的独立副本。
+func (d *EtcdDiscovery) GetInstances(serviceName string) ([]ServiceInstance, error) {
+	snapshot, err := d.GetSnapshot(serviceName)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]ServiceInstance, snapshot.Len())
+	for i := range result {
+		result[i] = snapshot.Instance(i)
 	}
 	return result, nil
 }

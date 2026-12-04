@@ -53,3 +53,23 @@ func TestWeightedRoundRobin_Empty(t *testing.T) {
 		t.Errorf("错误信息不匹配: %s", err.Error())
 	}
 }
+
+func TestWeightedRoundRobinSnapshotChanges(t *testing.T) {
+	w := NewWeightedRoundRobin()
+	previous := discovery.ViewInstances([]discovery.ServiceInstance{{ID: "gone"}, {ID: "a", Weight: 1}, {ID: "b", Weight: 1}})
+	if _, err := w.SelectSnapshot(previous, nil); err != nil {
+		t.Fatal(err)
+	}
+	updated := discovery.ViewInstances([]discovery.ServiceInstance{{ID: "b", Weight: 5}, {ID: "a", Weight: 1}})
+	counts := map[string]int{}
+	for range 60 {
+		inst, err := w.SelectSnapshot(updated, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		counts[inst.ID]++
+	}
+	if counts["b"] != 50 || counts["a"] != 10 || w.weights["gone"] != nil {
+		t.Fatalf("selection after update: counts %v, tracked %v", counts, w.weights)
+	}
+}

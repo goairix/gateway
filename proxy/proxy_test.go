@@ -252,3 +252,71 @@ func TestDispatcher_SSE(t *testing.T) {
 		t.Error("期望收到至少一条 SSE 事件数据")
 	}
 }
+
+func TestDispatcherHTTPTimeout(t *testing.T) {
+	canceled := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+			close(canceled)
+		case <-time.After(3 * time.Second):
+			t.Error("backend request outlived route deadline")
+		}
+	}))
+	defer backend.Close()
+	host, port := parseHostPort(t, backend.URL)
+	w := httptest.NewRecorder()
+	NewDispatcher().Forward(w, httptest.NewRequest("GET", "/", nil), &config.RouteConfig{Timeout: 150 * time.Millisecond}, &discovery.ServiceInstance{Host: host, Port: port})
+	if w.Code != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d", w.Code)
+	}
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("upstream never observed cancellation")
+	}
+}
+
+func TestDispatcherSSEExemptFromRouteTimeout(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: ok\n\n")
+	}))
+	defer backend.Close()
+	host, port := parseHostPort(t, backend.URL)
+	w := httptest.NewRecorder()
+	NewDispatcher().Forward(w, httptest.NewRequest("GET", "/", nil), &config.RouteConfig{Type: "sse", Timeout: time.Nanosecond}, &discovery.ServiceInstance{Host: host, Port: port})
+	if w.Code != 200 || w.Body.String() != "data: ok\n\n" {
+		t.Fatalf("response %d %q", w.Code, w.Body.String())
+	}
+}
+
+func TestDispatcherHTTPTimeoutAfterHeaders(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		io.WriteString(w, "partial")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+			t.Error("backend body stream outlived route deadline")
+		}
+	}))
+	defer backend.Close()
+	host, port := parseHostPort(t, backend.URL)
+	instance := &discovery.ServiceInstance{Host: host, Port: port}
+	d := NewDispatcher()
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		d.Forward(w, r, &config.RouteConfig{Timeout: 200 * time.Millisecond}, instance)
+	}))
+	defer gateway.Close()
+	resp, err := gateway.Client().Get(gateway.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusCreated || string(body) != "partial" || err == nil {
+		t.Fatalf("expected truncated upstream response, got %d %q %v", resp.StatusCode, body, err)
+	}
+}

@@ -1,6 +1,9 @@
 package discovery
 
-import "fmt"
+import (
+	"fmt"
+	"maps"
+)
 
 // 服务实例状态常量
 const (
@@ -29,6 +32,29 @@ func (si ServiceInstance) Addr() string {
 // IsAvailable 判断实例是否可接收新流量
 func (si ServiceInstance) IsAvailable() bool {
 	return si.Status == StatusUp
+}
+
+// InstanceSnapshot 是可用实例的只读视图，可在注册信息变动后继续读取。
+type InstanceSnapshot struct {
+	instances []ServiceInstance
+}
+
+// ViewInstances 将现有实例列表作为只读视图。视图存续期间，调用方必须保持列表及元数据不变。
+func ViewInstances(instances []ServiceInstance) InstanceSnapshot {
+	return InstanceSnapshot{instances: instances}
+}
+
+func (s InstanceSnapshot) Len() int { return len(s.instances) }
+
+func (s InstanceSnapshot) Weight(i int) int { return s.instances[i].Weight }
+
+func (s InstanceSnapshot) ID(i int) string { return s.instances[i].ID }
+
+// Instance 返回独立副本，调用方可以修改实例及其元数据。
+func (s InstanceSnapshot) Instance(i int) ServiceInstance {
+	inst := s.instances[i]
+	inst.Metadata = maps.Clone(inst.Metadata)
+	return inst
 }
 
 // Discovery 定义服务发现接口。

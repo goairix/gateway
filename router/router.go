@@ -23,6 +23,15 @@ func New(routes []config.RouteConfig) *Router {
 	return &Router{routes: sorted}
 }
 
+// Routes 遍历与 Match 使用同一快照的路由，供网关预建请求处理链。
+func (r *Router) Routes(yield func(*config.RouteConfig) bool) {
+	for i := range r.routes {
+		if !yield(&r.routes[i]) {
+			return
+		}
+	}
+}
+
 // Match 对请求路径进行最长前缀匹配，返回匹配的路由配置
 func (r *Router) Match(req *http.Request) (*config.RouteConfig, bool) {
 	path := req.URL.Path

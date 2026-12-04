@@ -154,3 +154,58 @@ func TestRequestSign_Disabled(t *testing.T) {
 		t.Errorf("禁用签名验证时期望状态码 %d，实际 %d", http.StatusOK, w.Code)
 	}
 }
+
+func TestRequestSignBodyReplay(t *testing.T) {
+	cfg := newRequestSignConfig(true)
+	body := string([]byte{0, 0xff, 0x80, 0x0a})
+	timestamp := fmt.Sprint(time.Now().Unix())
+	for _, length := range []int64{-1, 2, int64(len(body)), 1 << 50} {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req.ContentLength = length
+		req.Header.Set(cfg.SignHeader, buildSignature(cfg.Secret, body, timestamp))
+		req.Header.Set(cfg.TimestampHeader, timestamp)
+		w := httptest.NewRecorder()
+		NewRequestSign(cfg)(captureBodyHandler).ServeHTTP(w, req)
+		if w.Code != http.StatusOK || w.Body.String() != body {
+			t.Fatalf("length %d: code %d, body %q", length, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestRequestSignBodyLimit(t *testing.T) {
+	cfg := newRequestSignConfig(true)
+	body := "abcd"
+	timestamp := fmt.Sprint(time.Now().Unix())
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	req.ContentLength = -1
+	req.Header.Set(cfg.SignHeader, buildSignature(cfg.Secret, body, timestamp))
+	req.Header.Set(cfg.TimestampHeader, timestamp)
+	w := httptest.NewRecorder()
+	req.Body = http.MaxBytesReader(w, req.Body, 3)
+	NewRequestSign(cfg)(okHandler).ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("got %d for body over limit", w.Code)
+	}
+}
+
+func BenchmarkRequestSign1MiB(b *testing.B) {
+	cfg := newRequestSignConfig(true)
+	handler := NewRequestSign(cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	body := strings.Repeat("x", 1<<20)
+	timestamp := fmt.Sprint(time.Now().Unix())
+	signature := buildSignature(cfg.Secret, body, timestamp)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	for b.Loop() {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set(cfg.SignHeader, signature)
+		req.Header.Set(cfg.TimestampHeader, timestamp)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusNoContent {
+			b.Fatal(w.Code)
+		}
+	}
+}

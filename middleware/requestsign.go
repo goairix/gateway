@@ -13,14 +13,6 @@ import (
 	"github.com/goairix/gateway/config"
 )
 
-// computeHMACSHA256 计算 HMAC-SHA256 签名
-// data 为待签名数据，secret 为密钥
-func computeHMACSHA256(data, secret string) string {
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(data))
-	return hex.EncodeToString(mac.Sum(nil))
-}
-
 // NewRequestSign 创建请求签名验证中间件
 // 验证流程：检查请求头 -> 验证时间戳有效期 -> 验证 HMAC-SHA256 签名
 func NewRequestSign(cfg config.RequestSignConfig) Middleware {
@@ -70,16 +62,23 @@ func NewRequestSign(cfg config.RequestSignConfig) Middleware {
 			}
 
 			// 读取请求体用于签名验证
-			bodyBytes, err := io.ReadAll(r.Body)
-			if err != nil {
+			var body bytes.Buffer
+			if r.ContentLength > 0 {
+				// 限制由客户端声明长度触发的预分配，并留出 ReadFrom 检查 EOF 的空间。
+				body.Grow(int(min(r.ContentLength, 1<<20)) + bytes.MinRead)
+			}
+			if _, err := body.ReadFrom(r.Body); err != nil {
 				http.Error(w, "读取请求体失败", http.StatusForbidden)
 				return
 			}
 			// 恢复请求体，供后续 Handler 使用
-			r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+			r.Body = io.NopCloser(&body)
 
 			// 计算期望签名：HMAC-SHA256(body + timestamp)
-			expectedSig := computeHMACSHA256(string(bodyBytes)+timestampStr, cfg.Secret)
+			mac := hmac.New(sha256.New, []byte(cfg.Secret))
+			mac.Write(body.Bytes())
+			mac.Write([]byte(timestampStr))
+			expectedSig := hex.EncodeToString(mac.Sum(nil))
 
 			// 使用恒定时间比较防止时序攻击
 			if !hmac.Equal([]byte(signature), []byte(expectedSig)) {

@@ -20,7 +20,12 @@ func NewIPHash() *IPHash {
 
 // Select 根据客户端 IP 的 FNV-32a 哈希值选择实例
 func (h *IPHash) Select(instances []discovery.ServiceInstance, req *http.Request) (*discovery.ServiceInstance, error) {
-	if len(instances) == 0 {
+	return h.SelectSnapshot(discovery.ViewInstances(instances), req)
+}
+
+// SelectSnapshot 从只读快照中选择实例。
+func (h *IPHash) SelectSnapshot(instances discovery.InstanceSnapshot, req *http.Request) (*discovery.ServiceInstance, error) {
+	if instances.Len() == 0 {
 		return nil, errors.New("没有可用的服务实例")
 	}
 
@@ -33,11 +38,11 @@ func (h *IPHash) Select(instances []discovery.ServiceInstance, req *http.Request
 	hash := hasher.Sum32()
 
 	// 对实例数量取模确定目标实例
-	idx := int(hash) % len(instances)
+	idx := int(hash) % instances.Len()
 	if idx < 0 {
 		idx = -idx
 	}
-	selected := instances[idx]
+	selected := instances.Instance(idx)
 	return &selected, nil
 }
 
