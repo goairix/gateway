@@ -63,16 +63,40 @@ func (sw *statusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 
 // NewAccessLog 创建访问日志中间件，记录每个请求的方法、路径、状态码和耗时
 func NewAccessLog() Middleware {
+	return NewAccessLogWithTraffic(nil)
+}
+
+// TrafficObserver receives one start and one completion for each request, including streaming responses.
+type TrafficObserver interface {
+	RequestStarted()
+	RequestFinished(code int, end time.Time, elapsed time.Duration)
+}
+
+// NewAccessLogWithTraffic shares the access log's status writer and timing with the node traffic counters.
+func NewAccessLogWithTraffic(observer TrafficObserver) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
 			sw := &statusWriter{ResponseWriter: w, statusCode: http.StatusOK}
-			next.ServeHTTP(sw, r)
+			var elapsed time.Duration
+			func() {
+				if observer != nil {
+					observer.RequestStarted()
+				}
+				defer func() {
+					end := time.Now()
+					elapsed = end.Sub(start)
+					if observer != nil {
+						observer.RequestFinished(sw.statusCode, end, elapsed)
+					}
+				}()
+				next.ServeHTTP(sw, r)
+			}()
 			slog.InfoContext(r.Context(), "访问日志",
 				"method", r.Method,
 				"path", r.URL.Path,
 				"status", sw.statusCode,
-				"latency_ms", time.Since(start).Milliseconds(),
+				"latency_ms", elapsed.Milliseconds(),
 				"client_ip", r.RemoteAddr,
 			)
 		})

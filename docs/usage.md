@@ -37,6 +37,8 @@ config_center:
 
 ### server — 服务器
 
+可选的 `server.route_prefix` 指定所有业务路由共用的入口前缀。配置为 `/v1` 时，业务路由仍填写 `prefix: /users`。请求 `/v1/users/info` 先去掉 `/v1` 再进行路由匹配与路由级鉴权。默认转发为 `/users/info`；开启该路由的 `strip_prefix` 后，转发为 `/info`。查询参数保留。健康检查继续使用 `health.path`。
+
 ```yaml
 server:
   listen: ":8080"                  # 监听地址

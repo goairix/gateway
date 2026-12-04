@@ -2,9 +2,17 @@ package admin
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
+	"net"
+	"slices"
+	"strconv"
+	"syscall"
+
 	"io"
 	"net/http"
 	"net/url"
@@ -12,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/goairix/gateway/config"
 	"github.com/goairix/gateway/server"
 )
 
@@ -37,47 +46,181 @@ func ParseNodes(value string) ([]Node, error) {
 }
 
 type nodeState struct {
-	Name  string `json:"name"`
-	State string `json:"state"`
+	Diagnostic  string   `json:"diagnostic,omitempty"`
+	Differences []string `json:"differences,omitempty"`
+	Name        string   `json:"name"`
+	State       string   `json:"state"`
 	*server.RouteStatus
 }
 
 var nodeClient = &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
-func (c Console) pollNodes(ctx context.Context, digest string) []nodeState {
+func (c Console) pollNodes(ctx context.Context) []nodeState {
 	states := make([]nodeState, len(c.Nodes))
 	var group sync.WaitGroup
 	for i, node := range c.Nodes {
-		group.Go(func() {
-			states[i] = nodeState{Name: node.Name, State: "unreachable"}
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, node.URL, nil)
-			if err != nil {
-				return
-			}
-			req.Header.Set("Authorization", "Bearer "+c.Token)
-			resp, err := nodeClient.Do(req)
-			if err != nil {
-				return
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				return
-			}
-			var status server.RouteStatus
-			if json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&status) != nil || status.AppliedAt.IsZero() {
-				return
-			}
-			sum, err := hex.DecodeString(status.Digest)
-			if err != nil || len(sum) != 32 {
-				return
-			}
-			states[i].RouteStatus = &status
-			states[i].State = "pending"
-			if status.Digest == digest {
-				states[i].State = "applied"
-			}
-		})
+		group.Go(func() { states[i] = c.inspectNode(ctx, node) })
 	}
 	group.Wait()
 	return states
+}
+
+func (c Console) inspectNode(ctx context.Context, node Node) nodeState {
+	result := nodeState{Name: node.Name, State: "unreachable"}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, node.URL, nil)
+	if err != nil {
+		result.Diagnostic = "状态端点地址无效"
+		return result
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	resp, err := nodeClient.Do(req)
+	if err != nil {
+		result.Diagnostic = nodeReadError(err)
+		return result
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		switch resp.StatusCode {
+		case 401, 403:
+			result.Diagnostic = fmt.Sprintf("状态端点拒绝访问（HTTP %d），请核对状态令牌和访问权限", resp.StatusCode)
+		case 404:
+			result.Diagnostic = "未找到状态端点（HTTP 404），请核对地址和节点版本"
+		default:
+			result.Diagnostic = fmt.Sprintf("状态端点返回 HTTP %d", resp.StatusCode)
+		}
+		return result
+	}
+	var status server.RouteStatus
+	const limit = 4 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	switch {
+	case err != nil:
+		result.Diagnostic = nodeReadError(err)
+	case len(body) > limit:
+		result.Diagnostic = "状态响应超过 4 MiB"
+	case json.Unmarshal(body, &status) != nil:
+		result.Diagnostic = "状态响应不是有效的节点 JSON"
+	case status.AppliedAt.IsZero():
+		result.Diagnostic = "状态响应缺少有效的配置生效时间"
+	default:
+		sum, err := hex.DecodeString(status.Digest)
+		if err != nil || len(sum) != 32 {
+			result.Diagnostic = "状态响应中的配置摘要无效"
+			return result
+		}
+		result.RouteStatus = &status
+		result.State = "unknown"
+	}
+	return result
+}
+
+func nodeReadError(err error) string {
+	var timeout net.Error
+	var dns *net.DNSError
+	var cert *tls.CertificateVerificationError
+	switch {
+	case errors.As(err, &timeout) && timeout.Timeout():
+		return "读取节点状态超时"
+	case errors.As(err, &dns):
+		return "无法解析节点域名"
+	case errors.As(err, &cert):
+		return "节点 TLS 证书验证失败"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "节点拒绝连接，请检查状态端口是否监听"
+	default:
+		return "无法从节点读取状态，请检查网络连接"
+	}
+}
+
+// confirm compares observations from the data plane with the independently read configuration.
+func (n *nodeState) confirm(want Snapshot, routes []config.RouteSummary) {
+	if n.RouteStatus == nil {
+		return
+	}
+	if want.Digest == "" {
+		n.Diagnostic = "配置源不可用，无法核对已上报的配置"
+		return
+	}
+	prefix := ""
+	if n.RoutePrefix != nil {
+		prefix = *n.RoutePrefix
+	}
+	if n.Digest == want.Digest && prefix == want.RoutePrefix {
+		n.State = "applied"
+		return
+	}
+	n.State = "pending"
+	if prefix != want.RoutePrefix {
+		n.Differences = append(n.Differences, fmt.Sprintf("全局路径前缀：期望 %q，实际 %q", want.RoutePrefix, prefix))
+	}
+	if n.Digest != want.Digest {
+		before := len(n.Differences)
+		if n.Routes == nil {
+			n.Differences = append(n.Differences, "节点未上报路由详情")
+		} else {
+			n.Differences = append(n.Differences, routeDifferences(routes, n.Routes)...)
+		}
+		if n.ServiceControls != nil {
+			for _, item := range controlDiff(n.ServiceControls, want.ServiceControls) {
+				n.Differences = append(n.Differences, "服务控制（实际 → 期望）："+item)
+			}
+		} else if len(want.ServiceControls) > 0 {
+			n.Differences = append(n.Differences, "节点未上报服务控制，无法核对")
+		}
+		if len(n.Differences) == before {
+			n.Differences = append(n.Differences, "配置摘要不同，已上报的字段无法定位具体差异")
+		}
+	}
+}
+
+func routeDifferences(expected, reported []config.RouteSummary) []string {
+	type pair struct{ want, actual *config.RouteSummary }
+	byName := make(map[string]*pair, len(expected))
+	for i := range expected {
+		k := expected[i].Name
+		if byName[k] != nil {
+			return []string{"目标配置存在同名路由，无法按名称核对"}
+		}
+		byName[k] = &pair{want: &expected[i]}
+	}
+	for i := range reported {
+		k := reported[i].Name
+		if byName[k] == nil {
+			byName[k] = &pair{}
+		}
+		if byName[k].actual != nil {
+			return []string{"节点上报了同名路由，无法按名称核对"}
+		}
+		byName[k].actual = &reported[i]
+	}
+	var result []string
+	for _, name := range slices.Sorted(maps.Keys(byName)) {
+		entry := byName[name]
+		w, a := entry.want, entry.actual
+		switch {
+		case w == nil:
+			result = append(result, "节点额外加载路由 "+name)
+		case a == nil:
+			result = append(result, "节点缺少路由 "+name)
+		default:
+			fields := [][3]string{
+				{"路径前缀", w.Prefix, a.Prefix}, {"目标服务", w.Service, a.Service}, {"超时", w.Timeout, a.Timeout},
+				{"鉴权", w.Auth, a.Auth}, {"协议", w.Type, a.Type}, {"负载均衡", w.LoadBalancer, a.LoadBalancer},
+				{"移除前缀", strconv.FormatBool(w.StripPrefix), strconv.FormatBool(a.StripPrefix)},
+			}
+			if a.CanaryServices == nil {
+				if len(w.CanaryServices) > 0 {
+					result = append(result, fmt.Sprintf("路由 %s · 节点未上报灰度候选，无法核对", name))
+				}
+			} else if !slices.Equal(w.CanaryServices, a.CanaryServices) {
+				result = append(result, fmt.Sprintf("路由 %s · 灰度候选：期望 %q，实际 %q", name, w.CanaryServices, a.CanaryServices))
+			}
+			for _, f := range fields {
+				if f[1] != f[2] {
+					result = append(result, fmt.Sprintf("路由 %s · %s：期望 %q，实际 %q", name, f[0], f[1], f[2]))
+				}
+			}
+		}
+	}
+	return result
 }

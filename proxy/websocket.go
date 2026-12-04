@@ -11,6 +11,7 @@ import (
 
 	"github.com/goairix/gateway/config"
 	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/router"
 	"github.com/gorilla/websocket"
 )
 
@@ -62,22 +63,9 @@ func (p *WebSocketProxy) forward(w http.ResponseWriter, r *http.Request, instanc
 	defer func() { _ = clientConn.Close() }()
 
 	// 连接后端：保留原始查询串，并按需裁剪路径前缀
-	backendPath := r.URL.Path
-	if stripPrefix && prefix != "" {
-		backendPath = strings.TrimPrefix(backendPath, prefix)
-		if backendPath == "" || backendPath[0] != '/' {
-			backendPath = "/" + backendPath
-		}
-	}
-	backendURL := url.URL{
-		Scheme:   "ws",
-		Host:     instance.Addr(),
-		Path:     backendPath,
-		RawQuery: r.URL.RawQuery,
-	}
-	if backendPath == r.URL.Path {
-		// 路径未裁剪时保留原始编码，避免校验文件名被重新编码。
-		backendURL.RawPath = r.URL.RawPath
+	backendURL := url.URL{Scheme: "ws", Host: instance.Addr(), Path: r.URL.Path, RawPath: r.URL.RawPath, RawQuery: r.URL.RawQuery, ForceQuery: r.URL.ForceQuery}
+	if stripPrefix {
+		router.StripPathPrefix(&backendURL, prefix)
 	}
 
 	// 透传客户端请求头（剔除 WebSocket 握手相关的逐跳头，由 Dialer 自行生成）

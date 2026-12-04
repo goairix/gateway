@@ -85,27 +85,38 @@ func (s *Server) Reload(newCfg *config.Config) {
 }
 
 // buildHandler 根据配置构建完整的请求处理管线
-func (s *Server) buildHandler(cfg *config.Config) http.Handler {
+func (s *Server) buildHandler(cfg *config.Config, traffic *trafficHistory) http.Handler {
 	r := router.New(cfg.Routes)
-	lookup := snapshotLookup(s.discovery)
+	prefix := cfg.Server.EffectiveRoutePrefix()
+	lookup := discovery.WithServiceControls(snapshotLookup(s.discovery), cfg.ServiceControls)
 	handlers := make(map[*config.RouteConfig]http.Handler, len(cfg.Routes))
 	for route := range r.Routes {
 		handlers[route] = s.routeHandler(cfg, route, lookup)
 	}
 	coreHandler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		route, matched := r.Match(req)
+		route, matched := r.MatchScoped(req, prefix)
 		if !matched {
 			http.NotFound(w, req)
 			return
 		}
 		req.Pattern = route.Prefix
+		if prefix != "" {
+			u := *req.URL
+			router.StripPathPrefix(&u, prefix)
+			req = req.WithContext(req.Context())
+			req.URL = &u
+		}
 		handlers[route].ServeHTTP(w, req)
 	})
 
 	// 构建前置中间件链
+	accessLog := middleware.NewAccessLog()
+	if traffic != nil {
+		accessLog = middleware.NewAccessLogWithTraffic(traffic)
+	}
 	preRoute := middleware.Chain(
 		middleware.NewTracing(),
-		middleware.NewAccessLog(),
+		accessLog,
 		middleware.NewRecovery(),
 		middleware.NewCORS(cfg.CORS),
 		middleware.NewGlobalIPFilter(cfg.IPFilter),
@@ -118,7 +129,7 @@ func (s *Server) buildHandler(cfg *config.Config) http.Handler {
 	var handler http.Handler = preRoute(coreHandler)
 	if s.cfg.Metrics.Enabled {
 		handler = middleware.NewMetrics(func(req *http.Request) (string, string) {
-			route, matched := r.Match(req)
+			route, matched := r.MatchScoped(req, prefix)
 			if !matched {
 				return "unmatched", "http"
 			}

@@ -22,6 +22,7 @@ func TestLoadGatewayEnvironment(t *testing.T) {
 	t.Setenv("GATEWAY_SERVER_LISTEN", ":8082")
 	t.Setenv("GATEWAY_TELEMETRY_EXPORTER_PROTOCOL", "http")
 	t.Setenv("GATEWAY_METRICS_ENABLED", "true")
+	t.Setenv("GATEWAY_METRICS_ADMIN_TRAFFIC_ENABLED", "true")
 	path := writeLocalConfig(t, "routes: [{name: local}]")
 	r, err := Load(path)
 	if err != nil {
@@ -32,7 +33,7 @@ func TestLoadGatewayEnvironment(t *testing.T) {
 	if cfg.ConfigCenter == nil || cfg.ConfigCenter.Type != "static" || r.Source != "local" || r.SourcePath != path {
 		t.Fatal("expected static config from the local file")
 	}
-	if cfg.Server.Listen != ":8082" || cfg.Telemetry.Exporter.Protocol != "http" || !cfg.Metrics.Enabled {
+	if cfg.Server.Listen != ":8082" || cfg.Telemetry.Exporter.Protocol != "http" || !cfg.Metrics.Enabled || !cfg.Metrics.AdminTrafficEnabled {
 		t.Fatal("gateway environment overrides were not applied")
 	}
 	if len(cfg.Routes) != 1 || cfg.Routes[0].Timeout != 30*time.Second || cfg.Routes[0].LoadBalancer != "round_robin" {

@@ -39,7 +39,7 @@ func newServiceInstances(all []ServiceInstance) serviceInstances {
 			up = append(up, inst)
 		}
 	}
-	return serviceInstances{all: all, up: ViewInstances(up)}
+	return serviceInstances{all: all, up: InstanceSnapshot{instances: up, immutable: true}}
 }
 
 // EtcdDiscovery 基于 etcd 的服务发现实现
@@ -362,11 +362,7 @@ func (d *EtcdDiscovery) GetInstances(serviceName string) ([]ServiceInstance, err
 	if err != nil {
 		return nil, err
 	}
-	result := make([]ServiceInstance, snapshot.Len())
-	for i := range result {
-		result[i] = snapshot.Instance(i)
-	}
-	return result, nil
+	return snapshot.cloneInstances(), nil
 }
 
 // Watch 监听指定服务的实例变更（当前通过全局 Watch 实现，此方法预留）

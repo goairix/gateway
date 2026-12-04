@@ -15,6 +15,7 @@ import (
 
 	"github.com/goairix/gateway/config"
 	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/router"
 )
 
 // 所有 SSE 代理共享连接池，配置热更新重建代理时也复用已有连接。
@@ -77,11 +78,8 @@ func (p *SSEProxy) forward(w http.ResponseWriter, r *http.Request, instance *dis
 			req.URL.Scheme = target.Scheme
 			req.URL.Host = target.Host
 			req.Host = target.Host
-			if stripPrefix && prefix != "" {
-				req.URL.Path = strings.TrimPrefix(req.URL.Path, prefix)
-				if req.URL.Path == "" || req.URL.Path[0] != '/' {
-					req.URL.Path = "/" + req.URL.Path
-				}
+			if stripPrefix {
+				router.StripPathPrefix(req.URL, prefix)
 			}
 			// 禁止后端返回压缩内容
 			req.Header.Del("Accept-Encoding")

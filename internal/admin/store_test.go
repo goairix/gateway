@@ -18,7 +18,7 @@ func TestInheritedRoutesOnlyCopiedIntoRemoteConfig(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = d.editTimeout(Change{Route: "api", Timeout: "25s"}); err != nil {
+		if _, err = d.edit(Change{Route: "api", Timeout: "25s"}); err != nil {
 			t.Fatal(err)
 		}
 		data, err := d.renderRemote()
@@ -77,12 +77,12 @@ func TestInvalidTimeoutEdits(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, edit := range []Change{{Route: "api", Timeout: "30s"}, {Route: "api", Timeout: "0s"}, {Route: "api", Timeout: "-3s"}, {Route: "api", Timeout: "xx"}, {Route: "missing", Timeout: "1s"}} {
-		if _, err := d.editTimeout(edit); !errors.Is(err, ErrInvalid) {
+		if _, err := d.edit(edit); !errors.Is(err, ErrInvalid) {
 			t.Fatal(edit, err)
 		}
 	}
 	d.Routes = append(d.Routes, d.Routes[0])
-	if _, err := d.editTimeout(Change{Route: "api", Timeout: "1s"}); !errors.Is(err, ErrInvalid) {
+	if _, err := d.edit(Change{Route: "api", Timeout: "1s"}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
 }
@@ -132,7 +132,7 @@ func TestRenderPreservesUnrelatedYAML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = d.editTimeout(Change{Route: "api", Timeout: "14s"}); err != nil {
+	if _, err = d.edit(Change{Route: "api", Timeout: "14s"}); err != nil {
 		t.Fatal(err)
 	}
 	out, err := d.renderRemote()
@@ -168,7 +168,7 @@ routes:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = d.editTimeout(Change{Route: "api", Timeout: "5s"}); err != nil {
+	if _, err = d.edit(Change{Route: "api", Timeout: "5s"}); err != nil {
 		t.Fatal(err)
 	}
 	out, err := d.renderRemote()
@@ -197,11 +197,22 @@ func TestPublishRejectsIndirectOrSharedTimeout(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = d.editTimeout(Change{Route: "api", Timeout: "5s"}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err = d.renderRemote(); !errors.Is(err, ErrInvalid) {
+		if _, err = d.edit(Change{Route: "api", Timeout: "5s"}); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("unsafe alias edit %v: %s", err, remote)
 		}
+	}
+}
+
+func TestSnapshotUsesEffectiveGlobalRoutePrefix(t *testing.T) {
+	local := []byte("server: {route_prefix: /local}\nroutes: [{name: users, prefix: /users}]")
+	remote := []byte("server: {route_prefix: /v1/}")
+	d, err := loadDocument(local, remote, 12)
+	if err != nil || d.RoutePrefix != "/v1" {
+		t.Fatalf("etcd prefix %q: %v", d.RoutePrefix, err)
+	}
+	t.Setenv("GATEWAY_SERVER_ROUTE_PREFIX", "/from-env")
+	d, err = loadDocument(local, remote, 12)
+	if err != nil || d.RoutePrefix != "/from-env" {
+		t.Fatalf("environment prefix %q: %v", d.RoutePrefix, err)
 	}
 }

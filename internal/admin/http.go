@@ -45,6 +45,11 @@ func (c Console) Handler() http.Handler {
 	}
 	mux.Handle("GET /", http.FileServerFS(dist))
 	mux.HandleFunc("GET /api/state", c.state)
+	mux.HandleFunc("GET /api/cases", c.listCases)
+	mux.HandleFunc("POST /api/cases/run", c.runCases)
+	mux.HandleFunc("POST /api/cases/save", c.saveCase)
+	mux.HandleFunc("POST /api/cases/delete", c.deleteCase)
+	mux.HandleFunc("POST /api/routes/simulate", c.simulate)
 	for _, action := range []string{"preview", "publish", "rollback"} {
 		mux.HandleFunc("POST /api/"+action, func(w http.ResponseWriter, r *http.Request) { c.change(w, r, action) })
 	}
@@ -61,7 +66,7 @@ func (c Console) Handler() http.Handler {
 			fail(w, 401, "需要运维账号登录")
 			return
 		}
-		if r.Method == http.MethodPost && !operator {
+		if r.Method == http.MethodPost && !operator && r.URL.Path != "/api/routes/simulate" && r.URL.Path != "/api/cases/run" {
 			fail(w, 403, "当前账号只读")
 			return
 		}
@@ -76,17 +81,27 @@ func matchesPassword(given, want string) bool {
 func (c Console) state(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
+	observations := make(chan []nodeState, 1)
+	go func() { observations <- c.pollNodes(ctx) }()
 	snap, err := c.Store.Read(ctx)
+	var configError string
 	if err != nil {
-		slog.Error("读取路由状态失败", "error", err)
-		fail(w, 503, "读取配置源失败，请检查连接和配置")
-		return
+		slog.Error("读取配置状态失败", "error", err)
+		snap = Snapshot{}
+		configError = "读取配置源失败，请检查连接和配置"
+	}
+	routes := config.SummarizeRoutes(snap.Routes)
+	nodes := <-observations
+	for i := range nodes {
+		nodes[i].confirm(snap, routes)
 	}
 	user, _, _ := r.BasicAuth()
 	respond(w, 200, map[string]any{
-		"writable":    c.Store.Mode() == "etcd" && user == c.Operator,
+		"writable":    err == nil && c.Store.Mode() == "etcd" && user == c.Operator,
 		"environment": c.Environment, "mode": c.Store.Mode(), "version": snap.Version, "digest": snap.Digest,
-		"routes": config.SummarizeRoutes(snap.Routes), "nodes": c.pollNodes(ctx, snap.Digest), "history": snap.History,
+		"configuration_error": configError, "service_controls": snap.ServiceControls,
+		"auth_schemes": snap.AuthSchemes, "route_prefix": snap.RoutePrefix,
+		"routes": routes, "nodes": nodes, "history": snap.History,
 	})
 }
 
@@ -95,16 +110,8 @@ func (c Console) change(w http.ResponseWriter, r *http.Request, action string) {
 		fail(w, 403, "静态配置只读")
 		return
 	}
-	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if media != "application/json" {
-		fail(w, 415, "请求需要使用 JSON")
-		return
-	}
 	var change Change
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&change); err != nil || dec.Decode(&struct{}{}) != io.EOF {
-		fail(w, 400, "无效的变更请求")
+	if !readJSON(w, r, &change) {
 		return
 	}
 	if (action == "rollback" && change.RollbackID == "") || (action == "publish" && change.RollbackID != "") {
@@ -115,6 +122,8 @@ func (c Console) change(w http.ResponseWriter, r *http.Request, action string) {
 	defer cancel()
 	changes, err := c.Store.Change(ctx, change, c.Operator, action != "preview")
 	switch {
+	case errors.Is(err, errUndoConflict):
+		fail(w, 409, err.Error())
 	case errors.Is(err, ErrConflict):
 		fail(w, 409, "配置已变化，请刷新并重新预览")
 	case errors.Is(err, ErrReadOnly):
@@ -129,4 +138,19 @@ func (c Console) change(w http.ResponseWriter, r *http.Request, action string) {
 	default:
 		respond(w, 200, map[string]bool{"ok": true})
 	}
+}
+
+func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if media != "application/json" {
+		fail(w, 415, "请求需要使用 JSON")
+		return false
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil || dec.Decode(&struct{}{}) != io.EOF {
+		fail(w, 400, "无效的 JSON 请求")
+		return false
+	}
+	return true
 }

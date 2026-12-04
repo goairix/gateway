@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"fmt"
+	"maps"
 
 	"github.com/goairix/gateway/config"
 )
@@ -15,28 +16,39 @@ type StaticDiscovery struct {
 func NewStaticDiscovery(cfg *config.StaticDiscoveryConfig) *StaticDiscovery {
 	instances := make(map[string][]ServiceInstance)
 	for name, cfgInstances := range cfg.Services {
+		instances[name] = make([]ServiceInstance, 0, len(cfgInstances))
 		for i, inst := range cfgInstances {
 			instances[name] = append(instances[name], ServiceInstance{
-				ID:       fmt.Sprintf("%s-%d", name, i),
-				Name:     name,
-				Host:     inst.Host,
-				Port:     inst.Port,
-				Weight:   inst.Weight,
-				Status:   StatusUp,
-				Metadata: inst.Metadata,
+				ControlID: inst.ControlID(),
+				ID:        fmt.Sprintf("%s-%d", name, i),
+				Name:      name,
+				Host:      inst.Host,
+				Port:      inst.Port,
+				Weight:    inst.Weight,
+				Status:    StatusUp,
+				Metadata:  maps.Clone(inst.Metadata),
 			})
 		}
 	}
 	return &StaticDiscovery{instances: instances}
 }
 
-// GetInstances 获取指定服务名的所有实例
-func (d *StaticDiscovery) GetInstances(serviceName string) ([]ServiceInstance, error) {
+// GetSnapshot 返回当前静态实例的只读视图。
+func (d *StaticDiscovery) GetSnapshot(serviceName string) (InstanceSnapshot, error) {
 	instances, ok := d.instances[serviceName]
 	if !ok || len(instances) == 0 {
-		return nil, fmt.Errorf("服务 %q 未找到", serviceName)
+		return InstanceSnapshot{}, fmt.Errorf("服务 %q 未找到", serviceName)
 	}
-	return instances, nil
+	return InstanceSnapshot{instances: instances, immutable: true}, nil
+}
+
+// GetInstances 返回独立副本，以保持静态源只读。
+func (d *StaticDiscovery) GetInstances(serviceName string) ([]ServiceInstance, error) {
+	snapshot, err := d.GetSnapshot(serviceName)
+	if err != nil {
+		return nil, err
+	}
+	return snapshot.cloneInstances(), nil
 }
 
 // Watch 静态配置不支持动态监听，直接返回 nil

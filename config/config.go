@@ -15,19 +15,20 @@ const (
 
 // Config 网关顶层配置结构
 type Config struct {
-	ConfigCenter *ConfigCenterConfig         `mapstructure:"config_center,omitempty"`
-	Server       ServerConfig                `mapstructure:"server"`
-	Log          LogConfig                   `mapstructure:"log"`
-	Telemetry    TelemetryConfig             `mapstructure:"telemetry"`
-	Metrics      MetricsConfig               `mapstructure:"metrics"`
-	Health       HealthConfig                `mapstructure:"health"`
-	CORS         CORSConfig                  `mapstructure:"cors"`
-	IPFilter     IPFilterConfig              `mapstructure:"ip_filter"`
-	RateLimit    RateLimitConfig             `mapstructure:"rate_limit"`
-	RequestSign  RequestSignConfig           `mapstructure:"request_sign"`
-	AuthSchemes  map[string]AuthSchemeConfig `mapstructure:"auth_schemes"`
-	Routes       []RouteConfig               `mapstructure:"routes"`
-	Discovery    DiscoveryConfig             `mapstructure:"discovery"`
+	ServiceControls []ServiceControl            `json:"service_controls" mapstructure:"service_controls"`
+	ConfigCenter    *ConfigCenterConfig         `mapstructure:"config_center,omitempty"`
+	Server          ServerConfig                `mapstructure:"server"`
+	Log             LogConfig                   `mapstructure:"log"`
+	Telemetry       TelemetryConfig             `mapstructure:"telemetry"`
+	Metrics         MetricsConfig               `mapstructure:"metrics"`
+	Health          HealthConfig                `mapstructure:"health"`
+	CORS            CORSConfig                  `mapstructure:"cors"`
+	IPFilter        IPFilterConfig              `mapstructure:"ip_filter"`
+	RateLimit       RateLimitConfig             `mapstructure:"rate_limit"`
+	RequestSign     RequestSignConfig           `mapstructure:"request_sign"`
+	AuthSchemes     map[string]AuthSchemeConfig `mapstructure:"auth_schemes"`
+	Routes          []RouteConfig               `mapstructure:"routes"`
+	Discovery       DiscoveryConfig             `mapstructure:"discovery"`
 }
 
 // ConfigCenterConfig 配置中心配置
@@ -41,6 +42,7 @@ type EtcdSourceConfig = etcdsource.Config
 
 // ServerConfig HTTP服务器配置
 type ServerConfig struct {
+	RoutePrefix        string        `mapstructure:"route_prefix"`
 	Listen             string        `mapstructure:"listen"`
 	MaxRequestBodySize int64         `mapstructure:"max_request_body_size"`
 	ShutdownTimeout    time.Duration `mapstructure:"shutdown_timeout"`
@@ -86,10 +88,11 @@ type SamplerConfig struct {
 	Ratio float64 `mapstructure:"ratio"`
 }
 
-// MetricsConfig 指标采集配置（OTLP 协议导出）
+// MetricsConfig 配置 OTLP 指标导出和管理端流量采集。
 type MetricsConfig struct {
-	Enabled  bool           `mapstructure:"enabled"`
-	Exporter ExporterConfig `mapstructure:"exporter"`
+	AdminTrafficEnabled bool           `mapstructure:"admin_traffic_enabled"`
+	Enabled             bool           `mapstructure:"enabled"`
+	Exporter            ExporterConfig `mapstructure:"exporter"`
 }
 
 // HealthConfig 健康检查配置
@@ -325,6 +328,7 @@ type StaticDiscoveryConfig struct {
 
 // StaticInstanceConfig 静态服务实例配置
 type StaticInstanceConfig struct {
+	ID       string            `mapstructure:"id"` // 可选的稳定管控标识，缺省使用 host:port
 	Host     string            `mapstructure:"host"`
 	Port     int               `mapstructure:"port"`
 	Weight   int               `mapstructure:"weight"`

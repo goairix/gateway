@@ -6,30 +6,55 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/spf13/viper"
 )
 
 // DecodeRoutes uses the same decoder and defaults as a gateway node.
 func DecodeRoutes(document []byte) ([]RouteConfig, error) {
-	v := viper.New()
-	v.SetConfigType("yaml")
-	if err := v.ReadConfig(bytes.NewReader(document)); err != nil {
-		return nil, err
-	}
-	cfg, err := decodeConfig(v)
+	cfg, err := DecodeDocument(document)
 	if err != nil {
 		return nil, err
 	}
 	return cfg.Routes, nil
 }
 
+// DecodeDocument decodes a merged gateway document using the runtime defaults and environment.
+func DecodeDocument(document []byte) (*Config, error) {
+	v := viper.New()
+	v.SetConfigType("yaml")
+	if err := v.ReadConfig(bytes.NewReader(document)); err != nil {
+		return nil, err
+	}
+	return decodeConfig(v)
+}
+
+func (s ServerConfig) EffectiveRoutePrefix() string {
+	return strings.TrimRight(s.RoutePrefix, "/")
+}
+
 func RouteDigest(routes []RouteConfig) string {
 	if routes == nil {
 		routes = []RouteConfig{}
 	}
-	// RouteConfig contains only JSON-compatible values.
-	data, err := json.Marshal(routes)
+	return stateDigest(routes)
+}
+
+// RouteStateDigest preserves existing node digests when no service overrides are active.
+func RouteStateDigest(routes []RouteConfig, controls []ServiceControl) string {
+	if len(controls) == 0 {
+		return RouteDigest(routes)
+	}
+	return stateDigest(struct {
+		Routes   string
+		Controls []ServiceControl
+	}{RouteDigest(routes), controls})
+}
+
+func stateDigest(value any) string {
+	data, err := json.Marshal(value)
 	if err != nil {
 		panic(err)
 	}
@@ -40,24 +65,43 @@ func RouteDigest(routes []RouteConfig) string {
 // RouteSummary contains the route fields that may be returned to the console.
 // In particular, rewrite headers and authentication credentials are private.
 type RouteSummary struct {
-	Name    string `json:"name"`
-	Prefix  string `json:"prefix"`
-	Service string `json:"service"`
-	Timeout string `json:"timeout"`
-	Auth    string `json:"auth"`
+	CanaryServices []string `json:"canary_services"`
+	Name           string   `json:"name"`
+	Prefix         string   `json:"prefix"`
+	Service        string   `json:"service"`
+	Timeout        string   `json:"timeout"`
+	Auth           string   `json:"auth"`
+	Type           string   `json:"type"`
+	LoadBalancer   string   `json:"load_balancer"`
+	StripPrefix    bool     `json:"strip_prefix"`
+	AuthScheme     string   `json:"auth_scheme"`
+	AuthMode       string   `json:"auth_mode"`
 }
 
 func SummarizeRoutes(routes []RouteConfig) []RouteSummary {
 	result := make([]RouteSummary, 0, len(routes))
 	for _, r := range routes {
-		auth := "未配置"
-		if a := r.Middleware.Auth; a != nil {
-			auth = a.Scheme + " / " + a.defaultMode()
-			if len(a.Rules) > 0 {
-				auth += fmt.Sprintf("（%d 条子路径规则）", len(a.Rules))
+		route := RouteSummary{
+			CanaryServices: []string{},
+			Name:           r.Name, Prefix: r.Prefix, Service: r.Service, Timeout: r.Timeout.String(),
+			Type: r.Type, LoadBalancer: r.LoadBalancer, StripPrefix: r.StripPrefix, Auth: "未配置",
+		}
+		for _, rule := range r.Canary {
+			if rule.Service != "" && !slices.Contains(route.CanaryServices, rule.Service) {
+				route.CanaryServices = append(route.CanaryServices, rule.Service)
 			}
 		}
-		result = append(result, RouteSummary{r.Name, r.Prefix, r.Service, r.Timeout.String(), auth})
+		if route.Type == "" {
+			route.Type = "http"
+		}
+		if a := r.Middleware.Auth; a != nil {
+			route.AuthScheme, route.AuthMode = a.Scheme, a.defaultMode()
+			route.Auth = route.AuthScheme + " / " + route.AuthMode
+			if len(a.Rules) > 0 {
+				route.Auth += fmt.Sprintf("（%d 条子路径规则）", len(a.Rules))
+			}
+		}
+		result = append(result, route)
 	}
 	return result
 }

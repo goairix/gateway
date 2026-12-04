@@ -13,6 +13,7 @@ const (
 
 // ServiceInstance 表示一个后端服务实例
 type ServiceInstance struct {
+	ControlID    string // Static discovery keeps a separate stable selector for operator controls.
 	ID           string
 	Name         string
 	Host         string
@@ -22,6 +23,13 @@ type ServiceInstance struct {
 	Status       string
 	RegisteredAt string
 	Metadata     map[string]string
+}
+
+func (si ServiceInstance) controlID() string {
+	if si.ControlID != "" {
+		return si.ControlID
+	}
+	return si.ID
 }
 
 // Addr 返回 host:port 格式的地址
@@ -37,6 +45,7 @@ func (si ServiceInstance) IsAvailable() bool {
 // InstanceSnapshot 是可用实例的只读视图，可在注册信息变动后继续读取。
 type InstanceSnapshot struct {
 	instances []ServiceInstance
+	immutable bool // Built-in sources retain read-only storage across lookups.
 }
 
 // ViewInstances 将现有实例列表作为只读视图。视图存续期间，调用方必须保持列表及元数据不变。
@@ -55,6 +64,14 @@ func (s InstanceSnapshot) Instance(i int) ServiceInstance {
 	inst := s.instances[i]
 	inst.Metadata = maps.Clone(inst.Metadata)
 	return inst
+}
+
+func (s InstanceSnapshot) cloneInstances() []ServiceInstance {
+	result := make([]ServiceInstance, s.Len())
+	for i := range result {
+		result[i] = s.Instance(i)
+	}
+	return result
 }
 
 // Discovery 定义服务发现接口。

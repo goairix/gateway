@@ -64,10 +64,11 @@ func decodeConfig(v *viper.Viper) (*Config, error) {
 		}
 	}
 	for _, key := range []string{
+		"server.route_prefix",
 		"log.debug", "log.otlp_enabled", "log.exporter.protocol", "log.exporter.endpoint",
 		"telemetry.enabled", "telemetry.service_name", "telemetry.exporter.type",
 		"telemetry.exporter.protocol", "telemetry.exporter.endpoint", "telemetry.sampler.type", "telemetry.sampler.ratio",
-		"metrics.enabled", "metrics.exporter.type", "metrics.exporter.protocol", "metrics.exporter.endpoint",
+		"metrics.enabled", "metrics.admin_traffic_enabled", "metrics.exporter.type", "metrics.exporter.protocol", "metrics.exporter.endpoint",
 	} {
 		_ = v.BindEnv(key)
 	}
@@ -75,6 +76,14 @@ func decodeConfig(v *viper.Viper) (*Config, error) {
 	cfg := &Config{}
 	if err := v.Unmarshal(cfg); err != nil {
 		return nil, fmt.Errorf("解析网关配置失败: %w", err)
+	}
+	if cfg.Discovery.Type == "static" {
+		if err := cfg.Discovery.Static.validateControlIDs(); err != nil {
+			return nil, err
+		}
+	}
+	if err := ValidateServiceControls(cfg.ServiceControls); err != nil {
+		return nil, err
 	}
 	applyRouteDefaults(cfg)
 	return cfg, nil

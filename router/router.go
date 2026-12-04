@@ -2,6 +2,7 @@ package router
 
 import (
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 
@@ -34,11 +35,73 @@ func (r *Router) Routes(yield func(*config.RouteConfig) bool) {
 
 // Match 对请求路径进行最长前缀匹配，返回匹配的路由配置
 func (r *Router) Match(req *http.Request) (*config.RouteConfig, bool) {
+	return r.MatchScoped(req, "")
+}
+
+// MatchScoped applies the global mount at a path segment boundary. prefix has no trailing slash.
+func (r *Router) MatchScoped(req *http.Request, prefix string) (*config.RouteConfig, bool) {
 	path := req.URL.Path
+	if prefix != "" {
+		suffix, ok := strings.CutPrefix(path, prefix)
+		if !ok || (suffix != "" && suffix[0] != '/') {
+			return nil, false
+		}
+		if req.URL.RawPath != "" {
+			raw := req.URL.EscapedPath()
+			end := escapedPrefixEnd(raw, len(prefix))
+			if strings.Count(raw[:end], "/") != strings.Count(prefix, "/") || (end < len(raw) && raw[end] != '/') {
+				return nil, false
+			}
+		}
+		path = suffix
+		if path == "" {
+			path = "/"
+		}
+	}
 	for i := range r.routes {
 		if strings.HasPrefix(path, r.routes[i].Prefix) {
 			return &r.routes[i], true
 		}
 	}
 	return nil, false
+}
+
+// StripPathPrefix preserves the upstream path's original escapes and its query.
+func StripPathPrefix(u *url.URL, prefix string) {
+	if prefix == "" {
+		return
+	}
+	path, ok := strings.CutPrefix(u.Path, prefix)
+	if !ok {
+		return
+	}
+	raw := ""
+	if u.RawPath != "" {
+		escaped := u.EscapedPath()
+		raw = escaped[escapedPrefixEnd(escaped, len(prefix)):]
+		if strings.HasPrefix(path, "/") && raw != "" && raw[0] != '/' {
+			// An upstream request-target must begin with a literal slash.
+			raw = "/" + raw[3:]
+		}
+	}
+	if path == "" || path[0] != '/' {
+		path = "/" + path
+		if raw != "" {
+			raw = "/" + raw
+		}
+	}
+	u.Path, u.RawPath = path, raw
+}
+
+// Each percent triplet represents one byte of the decoded path.
+func escapedPrefixEnd(escaped string, decodedBytes int) int {
+	pos := 0
+	for range decodedBytes {
+		if escaped[pos] == '%' {
+			pos += 3
+		} else {
+			pos++
+		}
+	}
+	return pos
 }

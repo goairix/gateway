@@ -11,6 +11,7 @@
 
 # 服务器配置
 server:
+  # route_prefix: "/v1"             # 全局入口前缀，匹配业务路由前移除
   listen: ":8080"                    # 监听地址
   max_request_body_size: 10485760    # 请求体最大字节数（10MB）
   shutdown_timeout: 30s              # 优雅关闭超时时间
@@ -36,9 +37,10 @@ telemetry:
     type: "ratio"                    # 采样策略: always, never, ratio
     ratio: 0.1                       # 采样比例（ratio 模式下生效）
 
-# OpenTelemetry 指标采集
+# 指标采集
 metrics:
-  enabled: false
+  enabled: false                     # OpenTelemetry 指标导出
+  admin_traffic_enabled: false       # 管理端流量统计，默认关闭，支持热更新
   exporter:
     protocol: "grpc"                 # 导出协议: grpc 或 http
     endpoint: "localhost:4317"       # OTel Collector 地址

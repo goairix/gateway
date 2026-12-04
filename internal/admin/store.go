@@ -14,6 +14,7 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -33,20 +34,31 @@ var (
 )
 
 type Change struct {
-	Version    string `json:"version"`
-	Route      string `json:"route"`
-	Timeout    string `json:"timeout"`
-	Reason     string `json:"reason"`
-	RollbackID string `json:"rollback_id"`
+	Service    string       `json:"service"`
+	InstanceID string       `json:"instance_id"`
+	Weight     *int         `json:"weight"`
+	Operation  string       `json:"operation"`
+	Fields     *RouteFields `json:"fields"`
+	Version    string       `json:"version"`
+	Route      string       `json:"route"`
+	Timeout    string       `json:"timeout"`
+	Reason     string       `json:"reason"`
+	RollbackID string       `json:"rollback_id"`
 }
 
 type Snapshot struct {
-	Version, Digest string
-	Routes          []config.RouteConfig
-	History         []Record
+	ServiceControls              []config.ServiceControl
+	Version, Digest, RoutePrefix string
+	Routes                       []config.RouteConfig
+	History                      []Record
+	AuthSchemes                  []string
 }
 
 type Record struct {
+	Target     string    `json:"target,omitempty"`
+	Scope      string    `json:"scope,omitempty"`
+	Version    string    `json:"version,omitempty"`
+	Changes    []string  `json:"changes,omitempty"`
 	ID         string    `json:"id"`
 	Time       time.Time `json:"time"`
 	Actor      string    `json:"actor"`
@@ -127,20 +139,24 @@ func (s *Store) Mode() string {
 }
 
 type document struct {
+	healthPath string
 	Snapshot
 	revision        int64
 	remoteYAML      []byte
 	hasRemoteRoutes bool
 	editedRoute     int
-	editedTimeout   string
+	pending         *Change
+	localYAML       []byte
 
-	rawRoutes []any
-	effective *viper.Viper
+	rawControls       []any
+	hasRemoteControls bool
+	rawRoutes         []any
+	effective         *viper.Viper
 }
 
 // Keep the raw remote mapping for writes. Viper normalizes keys and includes bootstrap secrets.
 func loadDocument(local, remote []byte, revision int64) (document, error) {
-	d := document{revision: revision, remoteYAML: remote, effective: viper.New()}
+	d := document{revision: revision, remoteYAML: remote, localYAML: local, effective: viper.New()}
 	var overrides map[string]any
 	d.effective.SetConfigType("yaml")
 	if err := d.effective.ReadConfig(bytes.NewReader(local)); err != nil {
@@ -163,36 +179,72 @@ func loadDocument(local, remote []byte, revision int64) (document, error) {
 			return d, errors.New("远端配置无法合并")
 		}
 	}
-	key, ok := field(overrides, "routes")
-	d.hasRemoteRoutes = ok
-
-	source := overrides
-	if !ok {
-		source = base
-		key, ok = field(base, "routes")
+	var err error
+	d.rawRoutes, d.hasRemoteRoutes, err = effectiveList(base, overrides, "routes")
+	if err != nil {
+		return d, err
 	}
-	if ok {
-		d.rawRoutes, ok = source[key].([]any)
-		if !ok {
-			return d, errors.New("routes 必须为列表")
-		}
+	d.rawControls, d.hasRemoteControls, err = effectiveList(base, overrides, "service_controls")
+	if err != nil {
+		return d, err
 	}
 	data, err := yaml.Marshal(d.effective.AllSettings())
 	if err != nil {
 		return d, err
 	}
-	d.Routes, err = config.DecodeRoutes(data)
-	if err != nil || len(d.Routes) != len(d.rawRoutes) {
-		return d, errors.New("网关路由配置无效")
+	cfg, err := config.DecodeDocument(data)
+	if err != nil || len(cfg.Routes) != len(d.rawRoutes) || len(cfg.ServiceControls) != len(d.rawControls) {
+		return d, errors.New("网关路由或服务控制配置无效")
 	}
-	d.Digest = config.RouteDigest(d.Routes)
+	d.healthPath = cfg.Health.Path
+	d.Routes = cfg.Routes
+	d.RoutePrefix = cfg.Server.EffectiveRoutePrefix()
+	d.ServiceControls = cfg.ServiceControls
+	if d.ServiceControls == nil {
+		d.ServiceControls = []config.ServiceControl{}
+	}
+	d.Digest = config.RouteStateDigest(d.Routes, d.ServiceControls)
 	d.Version = fmt.Sprintf("%d-%x", revision, sha256.Sum256(local))
 	d.History = []Record{}
+	d.AuthSchemes = []string{}
+	for name, raw := range d.effective.GetStringMap("auth_schemes") {
+		scheme, _ := raw.(map[string]any)
+		typ, _ := scheme["type"].(string)
+		if (typ == "jwt" || typ == "api_key" || typ == "oauth2") && scheme[typ] != nil {
+			d.AuthSchemes = append(d.AuthSchemes, name)
+		}
+	}
+	slices.Sort(d.AuthSchemes)
 	return d, nil
 }
 
-// Replace only the routes value so unrelated YAML tags, anchors and comments survive publication.
+func effectiveList(base, overrides map[string]any, name string) ([]any, bool, error) {
+	key, remote := field(overrides, name)
+	raw := overrides[key]
+	if !remote {
+		var present bool
+		key, present = field(base, name)
+		if !present {
+			return []any{}, false, nil
+		}
+		raw = base[key]
+	}
+	items, ok := raw.([]any)
+	if !ok {
+		return nil, remote, fmt.Errorf("%s 必须为列表", name)
+	}
+	return items, remote, nil
+}
+
 func (d *document) renderRemote() ([]byte, error) {
+	if d.pending != nil {
+		return d.renderSection("routes", d.hasRemoteRoutes, d.rawRoutes, d.patchRoutes)
+	}
+	return d.renderSection("routes", d.hasRemoteRoutes, d.rawRoutes, nil)
+}
+
+// Replace or patch a single section; keep unrelated YAML tags, anchors and comments.
+func (d *document) renderSection(name string, remote bool, items []any, patch func(*yaml.Node, *yaml.Node) error) ([]byte, error) {
 	root := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 	doc := &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{root}}
 	if len(bytes.TrimSpace(d.remoteYAML)) != 0 {
@@ -207,28 +259,36 @@ func (d *document) renderRemote() ([]byte, error) {
 	}
 	var slot int
 	for i := 0; i < len(root.Content); i += 2 {
-		if strings.EqualFold(root.Content[i].Value, "routes") {
+		if strings.EqualFold(root.Content[i].Value, name) {
 			if slot != 0 {
-				return nil, fmt.Errorf("%w：routes 定义不唯一", ErrInvalid)
+				return nil, fmt.Errorf("%w：%s 定义不唯一", ErrInvalid, name)
 			}
 			slot = i + 1
 		}
 	}
-	if d.editedTimeout != "" && d.hasRemoteRoutes {
+	if patch != nil {
 		if slot == 0 {
-			return nil, fmt.Errorf("%w：无法直接编辑通过 YAML 合并继承的 routes", ErrInvalid)
+			if remote {
+				return nil, fmt.Errorf("%w：目标配置通过 YAML 合并继承", ErrInvalid)
+			}
+			value := new(yaml.Node)
+			if err := value.Encode(items); err != nil {
+				return nil, err
+			}
+			root.Content = append(root.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name}, value)
+			slot = len(root.Content) - 1
 		}
-		if err := d.patchTimeout(root, root.Content[slot]); err != nil {
+		if err := patch(root, root.Content[slot]); err != nil {
 			return nil, err
 		}
 		return yaml.Marshal(doc)
 	}
 	value := new(yaml.Node)
-	if err := value.Encode(d.rawRoutes); err != nil {
+	if err := value.Encode(items); err != nil {
 		return nil, err
 	}
 	if slot == 0 {
-		root.Content = append(root.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "routes"}, value)
+		root.Content = append(root.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name}, value)
 	} else {
 		old := root.Content[slot]
 		root.Content[slot] = value
@@ -241,51 +301,11 @@ func (d *document) renderRemote() ([]byte, error) {
 			}
 		})
 		if unsafeAlias {
-			return nil, fmt.Errorf("%w：其他配置引用了 routes 中的 YAML 锚点", ErrInvalid)
+			return nil, fmt.Errorf("%w：其他配置引用了 %s 中的 YAML 锚点", ErrInvalid, name)
 		}
 		value.HeadComment, value.LineComment, value.FootComment = old.HeadComment, old.LineComment, old.FootComment
 	}
 	return yaml.Marshal(doc)
-}
-
-func (d *document) patchTimeout(root, routes *yaml.Node) error {
-	if routes.Kind != yaml.SequenceNode || d.editedRoute >= len(routes.Content) {
-		return fmt.Errorf("%w：需要直接定义的路由列表", ErrInvalid)
-	}
-	route := routes.Content[d.editedRoute]
-	if route.Kind != yaml.MappingNode {
-		return fmt.Errorf("%w：需要直接定义的路由条目", ErrInvalid)
-	}
-	var timeout *yaml.Node
-	for i := 0; i < len(route.Content); i += 2 {
-		key := route.Content[i]
-		if strings.EqualFold(key.Value, "timeout") {
-			if timeout != nil {
-				return fmt.Errorf("%w：timeout 定义不唯一", ErrInvalid)
-			}
-			timeout = route.Content[i+1]
-		}
-	}
-	if timeout != nil && timeout.Kind != yaml.ScalarNode {
-		return fmt.Errorf("%w：timeout 必须为直接定义的标量", ErrInvalid)
-	}
-	shared := false
-	walkYAML(root, func(n *yaml.Node) {
-		if n.Kind == yaml.AliasNode && (n.Alias == routes || n.Alias == route || n.Alias == timeout) {
-			shared = true
-		}
-	})
-	if shared {
-		return fmt.Errorf("%w：目标超时会同时修改其他 YAML 引用", ErrInvalid)
-	}
-	if timeout == nil {
-		raw := d.rawRoutes[d.editedRoute].(map[string]any)
-		key, _ := field(raw, "timeout")
-		timeout = &yaml.Node{Kind: yaml.ScalarNode}
-		route.Content = append(route.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, timeout)
-	}
-	timeout.Tag, timeout.Value = "!!str", d.editedTimeout
-	return nil
 }
 
 func walkYAML(node *yaml.Node, visit func(*yaml.Node)) {
@@ -368,37 +388,6 @@ func (s *Store) Read(ctx context.Context) (Snapshot, error) {
 	return d.Snapshot, err
 }
 
-func (d *document) editTimeout(c Change) ([]string, error) {
-	value, err := time.ParseDuration(c.Timeout)
-	if err != nil || value <= 0 || c.Route == "" {
-		return nil, fmt.Errorf("%w：需要路由名称和正数时长", ErrInvalid)
-	}
-	index := -1
-	for i, r := range d.Routes {
-		if r.Name == c.Route {
-			if index != -1 {
-				return nil, fmt.Errorf("%w：路由名称重复", ErrInvalid)
-			}
-			index = i
-		}
-	}
-	if index < 0 {
-		return nil, fmt.Errorf("%w：找不到路由", ErrInvalid)
-	}
-	r := d.Routes[index]
-	if r.Timeout == value {
-		return nil, fmt.Errorf("%w：超时值未变化", ErrInvalid)
-	}
-	raw, ok := d.rawRoutes[index].(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("%w：路由格式无效", ErrInvalid)
-	}
-	key, _ := field(raw, "timeout")
-	raw[key] = value.String()
-	d.editedRoute, d.editedTimeout = index, value.String()
-	return []string{fmt.Sprintf("%s 超时 %s → %s", r.Name, r.Timeout, value)}, nil
-}
-
 func (d *document) restore(data []byte) ([]string, error) {
 	var target []any
 	if err := yaml.Unmarshal(data, &target); err != nil {
@@ -412,26 +401,21 @@ func (d *document) restore(data []byte) ([]string, error) {
 	if err != nil || len(routes) != len(target) {
 		return nil, errors.New("历史路由无效")
 	}
-	schemes := d.effective.GetStringMap("auth_schemes")
 	for _, r := range routes {
-		if a := r.Middleware.Auth; a != nil {
-			scheme, _ := schemes[a.Scheme].(map[string]any)
-			typ, _ := scheme["type"].(string)
-			if (typ != "jwt" && typ != "api_key" && typ != "oauth2") || scheme[typ] == nil {
-				return nil, fmt.Errorf("%w：历史路由引用了不可用的认证方案", ErrInvalid)
-			}
+		if a := r.Middleware.Auth; a != nil && !slices.Contains(d.AuthSchemes, a.Scheme) {
+			return nil, fmt.Errorf("%w：历史路由引用了不可用的认证方案", ErrInvalid)
 		}
 	}
 	var diff []string
-	before, after := config.SummarizeRoutes(d.Routes), config.SummarizeRoutes(routes)
+	before, after := d.Routes, routes
 	for i := 0; i < max(len(before), len(after)); i++ {
 		switch {
 		case i >= len(before):
-			diff = append(diff, "新增 "+summary(after[i]))
+			diff = append(diff, "新增 "+describeRoute(after[i]))
 		case i >= len(after):
-			diff = append(diff, "删除 "+summary(before[i]))
+			diff = append(diff, "删除 "+describeRoute(before[i]))
 		case !reflect.DeepEqual(d.rawRoutes[i], target[i]):
-			line := summary(before[i]) + " → " + summary(after[i])
+			line := describeRoute(before[i]) + " → " + describeRoute(after[i])
 			// Any fields outside the allowlist can contain credentials.
 			if fields := privateChanges(d.rawRoutes[i], target[i]); len(fields) > 0 {
 				line += "；" + strings.Join(fields, "、") + " 有变化（值已隐藏）"
@@ -443,7 +427,7 @@ func (d *document) restore(data []byte) ([]string, error) {
 		return nil, fmt.Errorf("%w：历史路由与当前版本相同", ErrInvalid)
 	}
 	d.rawRoutes = target
-	d.editedTimeout = ""
+	d.pending = nil
 	return diff, nil
 }
 
@@ -456,7 +440,7 @@ func privateChanges(before, after any) []string {
 		ak, hasA := field(a, key)
 		bk, hasB := field(b, key)
 		switch key {
-		case "name", "prefix", "service", "timeout":
+		case "name", "prefix", "service", "timeout", "type", "load_balancer", "strip_prefix":
 		default:
 			if hasA != hasB || !reflect.DeepEqual(a[ak], b[bk]) {
 				changed = append(changed, key)
@@ -492,16 +476,12 @@ func (s *Store) Change(ctx context.Context, c Change, actor string, commit bool)
 	if c.Version != d.Version {
 		return nil, ErrConflict
 	}
-	before, err := yaml.Marshal(d.rawRoutes)
-	if err != nil {
-		return nil, err
-	}
-	var changes []string
 	checks := []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(s.key), "=", d.revision)}
-	action := "publish"
+	action := c.Operation
+	var historical []byte
 	if c.RollbackID != "" {
-		if !recordID.MatchString(c.RollbackID) || c.Timeout != "" || c.Route != "" {
-			return nil, fmt.Errorf("%w：回滚参数无效", ErrInvalid)
+		if !recordID.MatchString(c.RollbackID) || c.Timeout != "" || c.Route != "" || c.Operation != "" || c.Fields != nil || c.Service != "" || c.InstanceID != "" || c.Weight != nil {
+			return nil, invalid("回滚参数无效")
 		}
 		key := s.key + "/admin/snapshots/" + c.RollbackID
 		res, err := s.client.Get(ctx, key)
@@ -509,28 +489,22 @@ func (s *Store) Change(ctx context.Context, c Change, actor string, commit bool)
 			return nil, err
 		}
 		if len(res.Kvs) == 0 {
-			return nil, fmt.Errorf("%w：回滚版本不存在", ErrInvalid)
+			return nil, invalid("回滚版本不存在")
 		}
 		checks = append(checks, clientv3.Compare(clientv3.ModRevision(key), "=", res.Kvs[0].ModRevision))
-		changes, err = d.restore(res.Kvs[0].Value)
-		if err != nil {
-			return nil, err
-		}
+		historical = res.Kvs[0].Value
 		action = "rollback"
-	} else {
-		changes, err = d.editTimeout(c)
-		if err != nil {
-			return nil, err
-		}
+	} else if action == "" {
+		action = "publish"
 	}
-	data, err := d.renderRemote()
+	r := Record{RollbackID: c.RollbackID, ID: rand.Text(), Time: time.Now().UTC(), Actor: actor, Reason: c.Reason, Action: action, Version: d.Version}
+	changes, data, before, err := d.prepareRelease(c, historical, &r)
 	if err != nil {
 		return nil, err
 	}
 	if !commit {
 		return changes, nil
 	}
-	r := Record{RollbackID: c.RollbackID, ID: rand.Text(), Time: time.Now().UTC(), Actor: actor, Reason: c.Reason, Action: action}
 	metadata, err := json.Marshal(r)
 	if err != nil {
 		return nil, err
