@@ -2,8 +2,7 @@ import React from 'react'
 
 export default function HistoryDetails({ record }) {
   return (
-    <details>
-      <summary>{record.target || '旧版快照'}</summary>
+    <div className="record-fields">
       <p>
         记录编号 <code>{record.id}</code>
       </p>
@@ -25,6 +24,6 @@ export default function HistoryDetails({ record }) {
         </ul>
       )}
       {record.scope !== 'change' && <p>此记录使用整段快照，恢复范围以预览为准。</p>}
-    </details>
+    </div>
   )
 }

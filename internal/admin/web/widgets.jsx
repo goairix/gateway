@@ -42,6 +42,20 @@ export function Search({ value, set, label }) {
     </label>
   )
 }
+export function FilterChoices({ label, value, set, options }) {
+  return (
+    <div className="choice-filter" role="group" aria-label={label}>
+      <span>{label}</span>
+      <div className="segment">
+        {Object.entries(options).map(([key, name]) => (
+          <button key={key} type="button" aria-pressed={value === key} onClick={() => set(key)}>
+            {name}
+          </button>
+        ))}
+      </div>
+    </div>
+  )
+}
 export const numbers = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 export function fmt(value) {
   return Number.isFinite(value) ? numbers.format(value) : '—'

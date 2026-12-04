@@ -126,7 +126,7 @@ export default function RegressionCases({
   const result = !disabled && report?.payload === payload && report.result
   const editable = local || writable
   return (
-    <section>
+    <section className="regression-suite">
       <h3>路由回归用例</h3>
       <p className="sub">
         {local ? '用例仅保存在本浏览器。' : '此环境的账号共享用例。'}
@@ -167,8 +167,10 @@ export default function RegressionCases({
           <summary>管理用例（{catalog.cases.length}）</summary>
           {!catalog.cases.length && <p>试算一个路径后可将结果保存为用例。</p>}
           {catalog.cases.map((item) => (
-            <p key={item.name}>
-              {item.name} · <code>{item.path}</code>
+            <p key={item.name} className="case-item">
+              <span>
+                {item.name} · <code>{item.path}</code>
+              </span>
               {editable && (
                 <button type="button" disabled={busy || disabled} onClick={() => change('delete', item.name)}>
                   删除

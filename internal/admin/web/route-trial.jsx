@@ -79,37 +79,39 @@ export default function RouteTrial({
   }
   return (
     <section className="route-trial">
-      <h3>路由试算</h3>
-      <div className="trial-input">
-        <label>
-          请求路径（可含查询参数）
-          <input
-            value={path}
-            placeholder="/v1/users/info?x=1"
-            onChange={(e) => setPath(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault()
-                run()
-              }
-            }}
-          />
-        </label>
-        <button type="button" onClick={run} disabled={!path || busy || disabled}>
-          {busy ? '试算中…' : '试算路径'}
-        </button>
-      </div>
-      {displayed?.error && (
-        <p role="alert" className="error">
-          {displayed.error}
-        </p>
-      )}
-      {displayed?.result && (
-        <div className="trial-results" role="status">
-          <Result title="当前配置" result={displayed.result.current} />
-          {displayed.result.draft && <Result title="未发布草稿" result={displayed.result.draft} />}
+      <div className="trial-runner">
+        <h3>路由试算</h3>
+        <div className="trial-input">
+          <label>
+            请求路径（可含查询参数）
+            <input
+              value={path}
+              placeholder="/v1/users/info?x=1"
+              onChange={(e) => setPath(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  run()
+                }
+              }}
+            />
+          </label>
+          <button type="button" onClick={run} disabled={!path || busy || disabled}>
+            {busy ? '试算中…' : '试算路径'}
+          </button>
         </div>
-      )}
+        {displayed?.error && (
+          <p role="alert" className="error">
+            {displayed.error}
+          </p>
+        )}
+        {displayed?.result && (
+          <div className="trial-results" role="status">
+            <Result title="当前配置" result={displayed.result.current} />
+            {displayed.result.draft && <Result title="未发布草稿" result={displayed.result.draft} />}
+          </div>
+        )}
+      </div>
       <RegressionCases
         api={api}
         {...{ version, draft, mode, environment, writable, preview, disabled, path }}

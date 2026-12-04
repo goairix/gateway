@@ -1,6 +1,6 @@
 import React, { useState } from 'react'
 import { instancePolicy, reportedControlID, routeRole, serviceImpact } from './telemetry'
-import { Icon, Search } from './widgets'
+import { FilterChoices, Icon, Search } from './widgets'
 
 function routeLabels(routes, service) {
   return routes.map((r) => r.name + '（' + routeRole(r, service) + '）').join('、') || '无'
@@ -49,12 +49,12 @@ export default function Services({ inventory, nodes, canWrite, create, control, 
         </div>
         <div className="filters">
           <Search label="搜索服务名称" value={search} set={setSearch} />
-          <select aria-label="服务来源" value={filter} onChange={(e) => setFilter(e.target.value)}>
-            <option value="">全部来源</option>
-            <option value="static">静态配置</option>
-            <option value="etcd">etcd 注册中心</option>
-            <option value="referenced">仅路由引用</option>
-          </select>
+          <FilterChoices
+            label="发现来源"
+            value={filter}
+            set={setFilter}
+            options={{ '': '全部', static: '静态配置', etcd: 'etcd 注册中心', referenced: '仅路由引用' }}
+          />
         </div>
         {filtered.length ? (
           <div className="scroll">
@@ -239,7 +239,7 @@ export function ServiceImpact({ state, change, refreshError }) {
   const routes = (state.routes || []).filter((r) => routeRole(r, change.service))
   const nodes = serviceImpact(state.nodes || [], state.service_controls, change)
   return (
-    <section className="diff">
+    <section className="diff service-impact">
       <h3>服务影响预览</h3>
       <p>配置关联路由 · {state.configuration_error ? '未知' : routeLabels(routes, change.service)}</p>
       <p>按节点最近上报的发现状态估算。变更后包含已发布、等待节点生效的流量策略。</p>
@@ -251,8 +251,7 @@ export function ServiceImpact({ state, change, refreshError }) {
             <thead>
               <tr>
                 <th>网关节点</th>
-                <th>当前可选</th>
-                <th>变更后可选</th>
+                <th>可选实例（当前 → 变更后）</th>
                 <th>影响</th>
               </tr>
             </thead>
@@ -260,8 +259,9 @@ export function ServiceImpact({ state, change, refreshError }) {
               {nodes.map((n) => (
                 <tr key={n.name}>
                   <td>{n.name}</td>
-                  <td>{n.before ?? '未知'}</td>
-                  <td>{n.after ?? '未知'}</td>
+                  <td>
+                    {n.before ?? '未知'} → <b>{n.after ?? '未知'}</b>
+                  </td>
                   <td>
                     {n.reason ||
                       (n.after == null ? (
