@@ -1,105 +1,62 @@
 # Gateway
 
-一个基于 Go 实现的轻量级高性能 API 网关，支持动态路由、多协议代理、服务发现、认证鉴权、可观测性等企业级能力。
+Gateway 是一个用 Go 编写的无状态 API 网关。它按路径匹配路由，在网关侧完成鉴权、限流和负载均衡，再将 HTTP、WebSocket 或 SSE 请求转发给上游服务。路由由网关统一配置。使用 Go SDK 的服务可以向 etcd 注册实例，供网关发现。
 
-## 特性
+`gateway` 负责业务转发，可独立启动。配套的 `gateway-admin` 提供 React 运维页面，用于查看节点状态、管理路由和服务、监控流量和追踪配置发布。
 
-- **多协议代理** — HTTP、WebSocket、SSE 透明转发
-- **服务发现** — 静态配置 / etcd 注册中心，Watch 实时感知实例上下线
-- **负载均衡** — Round Robin、加权轮询、随机、IP Hash、最少连接
-- **认证鉴权** — JWT、API Key、OAuth2，按路由独立配置
-- **流量治理** — 滑动窗口限流、IP 黑白名单、请求签名验证
-- **灰度发布** — 基于权重和请求头匹配的 Canary 路由
-- **可观测性** — 通过 `goairix/observability` 独立上报追踪、指标和日志，支持 OTLP/gRPC 与 OTLP/HTTP
-- **熔断重试** — 内置熔断器与可配置重试策略
-- **配置中心** — 通过 `goairix/config` 加载本地 YAML、合并 etcd 配置并监听路由更新
+## 本地运行
 
-## 架构
+需要 Go 1.26.11 或更高版本。在仓库根目录执行以下命令，使用静态配置启动网关。
 
-```
-Client → Gateway → [中间件链] → 负载均衡 → 后端服务
-                     ├── Tracing
-                     ├── AccessLog
-                     ├── Recovery
-                     ├── CORS
-                     ├── IP Filter
-                     ├── Rate Limit
-                     ├── Auth
-                     ├── Request Sign
-                     └── Rewrite
+```sh
+CONFIG_CENTER_TYPE=static go run ./cmd/gateway -config gateway.yaml
 ```
 
-## 快速开始
+另开终端，检查网关是否就绪。
 
-### 环境要求
-
-- Go 1.26.11 或更高版本
-
-### 编译运行
-
-```bash
-# 编译
-go build -o gateway ./cmd/gateway/
-
-# 运行（默认读取 gateway.yaml）
-./gateway
-
-# 指定配置文件
-./gateway -config /path/to/gateway.yaml
+```sh
+curl -fsS http://127.0.0.1:8080/health
 ```
 
-### 最小配置
-
-```yaml
-server:
-  listen: ":8080"
-
-discovery:
-  type: "static"
-  static:
-    services:
-      my-api:
-        - host: "127.0.0.1"
-          port: 8081
-
-routes:
-  - name: "my-api"
-    prefix: "/api"
-    service: "my-api"
-```
-
-React 运维控制台提供集群总览、路由管理、服务和实例管理、节点状态、流量监控及发布历史。在 etcd 环境可发布路由、暂停服务、上下线实例和调整权重，逐节点核对生效情况并回滚。静态配置只读。启动方式见 [管理端使用说明](docs/gateway-admin.md)。
+仓库自带的路由将 `/api/v1/users` 转发给 `user-service`，示例上游地址是 `127.0.0.1:8081`。要验证业务转发，请先启动该服务，或把 `discovery.static.services.user-service` 改为实际地址。此路由默认要求 JWT，`/api/v1/users/login` 等例外路径在路由的鉴权规则中定义。部署时请替换示例 JWT 密钥。[默认配置](gateway.yaml)
 
 ## 部署
 
-网关和管理端分别构建镜像，均内置同一份[根目录配置](gateway.yaml)。Kubernetes 默认读取镜像内的配置，Docker Compose 使用宿主机文件覆盖。管理员账号在部署时提供。
+| 方式 | 默认部署 | 管理端如何找到网关 |
+| --- | --- | --- |
+| [Docker Compose](deploy/docker/README.md) | 单机运行一个网关和一个管理端。宿主机 `127.0.0.1:8080` 直连网关，`127.0.0.1:9090` 访问管理端。 | 通过容器网络访问 `gateway:9101`。 |
+| [Kubernetes](deploy/k8s/README.md) | 网关使用 Deployment，默认两个副本，业务 Service 向就绪 Pod 分流。管理端单独部署。 | 通过无头 Service 发现各 Pod 的状态地址，随扩缩容和滚动更新调整。 |
 
-- [Docker Compose 部署](deploy/docker/README.md) · 单机运行一个网关和一个管理端。
-- [Kubernetes 部署](deploy/k8s/README.md) · 无状态 Deployment 支持并行扩缩容，管理端自动发现网关副本。
+两个镜像都将仓库根目录的 `gateway.yaml` 复制到 `/etc/gateway/gateway.yaml`。Compose 默认在该路径挂载宿主机文件，Kubernetes 默认读取镜像内的文件。管理员账号与节点状态令牌在部署时单独提供。
 
-## 项目结构
+## 路由配置与服务发现
 
-```
-├── cmd/gateway/       # 入口
-├── config/            # 配置加载与结构定义
-├── server/            # HTTP 服务器
-├── router/            # 路由匹配
-│   └── loadbalancer/  # 负载均衡策略
-├── proxy/             # 代理实现（HTTP/WebSocket/SSE/熔断/重试）
-├── middleware/         # 中间件
-├── discovery/         # 服务发现（static/etcd）
-└── pkg/               # 公共包
-    ├── logger/        # 结构化日志（zap）
-    ├── telemetry/     # 组装追踪、指标和日志的 Runtime
-    ├── trace/         # 将网关配置传给共享追踪组件
-    ├── metrics/       # OpenTelemetry 指标采集
-    └── health/        # 健康检查
-```
+`config_center.type` 决定**从哪里读取路由配置**，也决定管理端可以执行哪些操作。
 
-## 文档
+| 配置来源 | 如何变更路由 |
+| --- | --- |
+| 本地 YAML（默认） | 编辑 `gateway.yaml` 并重启网关加载。管理端可查看路由、试算路径和核对节点配置，路由只读。 |
+| etcd | 网关加载本地引导配置，合并指定 etcd key 中的配置并监听更新。管理端支持新增、编辑和删除路由，预览后发布，逐节点确认生效，也可从发布记录回滚。 |
 
-详细配置说明和使用手册请参阅 [docs/usage.md](docs/usage.md)。
+`discovery.type` 决定**从哪里获取上游实例**。选择 `static` 时，在 YAML 中填写服务名、地址和端口。选择 `etcd` 时，网关跟踪已注册实例的上下线。这两个选项独立，例如可以把路由写在本地 YAML，同时通过 etcd 发现上游实例。[配置与 SDK 使用手册](docs/usage.md)
 
-## License
+### 转发路径示例
 
-MIT
+假设全局入口前缀 `server.route_prefix` 为 `/v1`，业务路由的 `prefix` 为 `/users`。请求 `/v1/users/info?id=42` 会先去掉 `/v1`，再匹配 `/users` 路由。上游收到的路径取决于该路由的 `strip_prefix` 设置。
+
+| 路由设置 | 上游收到 |
+| --- | --- |
+| `strip_prefix: false`（默认） | `/users/info?id=42` |
+| `strip_prefix: true` | `/info?id=42` |
+
+路由可分别配置 JWT、API Key 或 OAuth2 鉴权，并按子路径调整鉴权规则。灰度发布可按权重或请求头选择目标服务。链路追踪、指标和日志支持通过 OTLP 上报。[配置手册](docs/usage.md)
+
+## 运维管理端
+
+管理端使用部署时提供的单个管理员账号登录。网关与管理端通过同一个 `GATEWAY_STATUS_TOKEN` 访问节点状态接口。每个节点分别报告已加载的配置，运维人员可以在发布后定位仍待同步或无法连接的节点。
+
+服务页可查看发现来源、实例及关联路由。在 etcd 配置模式下可暂停服务流量、上下线实例或调整权重。流量监控默认关闭，需要时在网关配置中开启 `metrics.admin_traffic_enabled`。原生启动命令、账号文件格式和发布流程见[管理端使用说明](docs/gateway-admin.md)。
+
+## 许可证
+
+[MIT](LICENSE)
