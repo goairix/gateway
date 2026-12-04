@@ -6,10 +6,12 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/goairix/gateway/config"
 	"github.com/goairix/gateway/discovery"
@@ -30,9 +32,10 @@ type application struct {
 
 func main() {
 	path := flag.String("config", "gateway.yaml", "配置文件路径")
+	statusAddr := flag.String("status-listen", "", "可选的内网节点状态监听地址")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	err := run(ctx, *path)
+	err := run(ctx, *path, *statusAddr)
 	stop()
 	if err != nil {
 		slog.Error("网关退出", "error", err)
@@ -40,7 +43,7 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, path string) (err error) {
+func run(ctx context.Context, path, statusAddr string) (err error) {
 	result, err := config.Load(path)
 	if err != nil {
 		return fmt.Errorf("加载配置: %w", err)
@@ -66,9 +69,22 @@ func run(ctx context.Context, path string) (err error) {
 	if err := result.Watch(ctx, app.server.Reload); err != nil {
 		return fmt.Errorf("启动配置监听: %w", err)
 	}
+	serveErr := make(chan error, 2)
+	if statusAddr != "" {
+		token := os.Getenv("GATEWAY_STATUS_TOKEN")
+		if token == "" {
+			return errors.New("启用节点状态监听需要 GATEWAY_STATUS_TOKEN")
+		}
+		listener, err := net.Listen("tcp", statusAddr)
+		if err != nil {
+			return err
+		}
+		status := &http.Server{Handler: app.server.StatusHandler(token), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
+		defer status.Close()
+		go func() { serveErr <- status.Serve(listener) }()
+	}
 	app.printStartupInfo()
 
-	serveErr := make(chan error, 1)
 	go func() { serveErr <- app.server.Start() }()
 	select {
 	case err := <-serveErr:

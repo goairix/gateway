@@ -30,6 +30,14 @@ func centerEnvName(key string) string {
 
 // Load 加载本地配置，并在启用配置中心时合并远端配置。
 func Load(path string) (*LoadResult, error) {
+	if err := LoadCenterEnv(); err != nil {
+		return nil, err
+	}
+	return configclient.Load(path, decodeConfig)
+}
+
+// LoadCenterEnv resolves legacy configuration-center variables for both executables.
+func LoadCenterEnv() error {
 	// 共享库在调用网关解码器前选源，先补齐旧版 .env 使用的配置中心变量。
 	_ = godotenv.Load()
 	for _, key := range centerKeys {
@@ -39,10 +47,10 @@ func Load(path string) (*LoadResult, error) {
 			continue
 		}
 		if err := os.Setenv(name, legacy); err != nil {
-			return nil, fmt.Errorf("设置配置中心环境变量 %s: %w", name, err)
+			return fmt.Errorf("设置配置中心环境变量 %s: %w", name, err)
 		}
 	}
-	return configclient.Load(path, decodeConfig)
+	return nil
 }
 
 func decodeConfig(v *viper.Viper) (*Config, error) {

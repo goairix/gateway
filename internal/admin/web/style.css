@@ -1,0 +1,77 @@
+:root {
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  color: #183838; background: #f4f7f6; font-synthesis: none;
+  --line: #d8e2de; --green: #176859; --muted: #566e69;
+}
+* { box-sizing: border-box }
+body { margin: 0; line-height: 1.6 }
+button, input, textarea { font: inherit }
+button { cursor: pointer; color: inherit; border: 1px solid #b8c9c2; background: white; border-radius: 6px; padding: 6px 14px; font-size: 14px; font-weight: 600 }
+button:hover { background: #ecf4ef }
+button:disabled { opacity: .52; cursor: default }
+:focus-visible { outline: 3px solid #41847c; outline-offset: 3px }
+.mast { background: #123737; color: white; border-bottom: 3px solid #a6d888 }
+.mastinner, main { width: min(1180px, 92%); margin: auto }
+.mastinner { display: flex; align-items: center; gap: 12px; min-height: 66px }
+.mastinner strong { font-size: 18px }
+.symbol { display: grid; place-items: center; border-radius: 7px; background: #c3e8a7; color: #123737; font-size: 23px; line-height: 1; height: 32px; width: 32px }
+.environment { margin-left: auto; display: flex; align-items: center; gap: 9px; font-size: 13px }
+.environment i { width: 7px; height: 7px; border-radius: 50%; background: #b1d98c }
+main { padding: 32px 0 60px }
+.titlebar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 24px }
+h1, h2, h3, p { margin: 0 }
+h1 { font-size: clamp(26px, 4vw, 36px); letter-spacing: -.04em }
+.sub, .meta, small { color: var(--muted) }
+.sub { font-size: 13px }
+.metrics { display: grid; grid-template-columns: repeat(3, 1fr); border: 1px solid #c8dbd0; background: #eaf2eb; border-radius: 10px; padding: 20px 0 }
+.metrics div { padding: 0 clamp(12px, 3vw, 40px); display: flex; flex-direction: column }
+.metrics div + div { border-left: 1px solid #c5d6ca }
+.metrics span { font-size: 13px; color: #46665c }
+.metrics strong { font-size: clamp(20px, 3.5vw, 32px); line-height: 1.5; letter-spacing: -.03em }
+.metrics em { font-style: normal; font-weight: 400; color: #526e60; font-size: .6em }
+small { font-size: 12px }
+.meta { display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 12px; margin: 12px 0 26px; overflow-wrap: anywhere }
+code, .diff li { font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace }
+.panel { background: white; border: 1px solid var(--line); border-radius: 10px; overflow: hidden }
+nav { display: flex; gap: 20px; border-bottom: 1px solid var(--line); padding: 0 22px }
+nav button { background: transparent; border: 0; border-radius: 0; padding: 16px 4px 13px; border-bottom: 3px solid transparent; color: var(--muted) }
+nav button[aria-pressed=true] { color: var(--green); border-bottom-color: var(--green) }
+.scroll { overflow-x: auto }
+table { width: 100%; border-collapse: collapse; font-size: 14px; text-align: left }
+th, td { padding: 13px 20px; border-bottom: 1px solid #e7edeb }
+th { white-space: nowrap; font-size: 12px; font-weight: 600; color: #58706a; background: #f7faf8 }
+tbody tr:last-child td { border-bottom: 0 }
+tbody tr:hover { background: #f9fbf9 }
+.strong { font-weight: 600 }
+.link { border: 0; padding: 3px 0; white-space: nowrap; background: transparent; color: var(--green) }
+.link:hover { text-decoration: underline; background: transparent }
+.empty { padding: 44px 18px; color: var(--muted); text-align: center }
+.node + .node { border-top: 1px solid var(--line) }
+summary { padding: 16px 22px; cursor: pointer; overflow-wrap: anywhere }
+summary .sub { margin-left: 18px }
+.pill { display: inline-block; margin-left: 12px; padding: 1px 9px; border-radius: 14px; font-size: 12px; background: #edf1ee }
+.applied { background: #e3f1e5; color: #22573c }
+.pending { background: #fff1d7; color: #7c511c }
+.unreachable, .error { background: #fae8e5; color: #8b3024 }
+.nodebody { padding: 0 22px 18px; font-size: 13px; overflow-wrap: anywhere }
+h3 { font-size: 14px; margin: 10px 0 }
+.notice, .error { border-radius: 6px; margin-bottom: 14px; padding: 10px 14px; font-size: 14px; overflow-wrap: anywhere }
+.notice { color: var(--green); background: #dfefe3 }
+dialog { border: 1px solid var(--line); width: min(470px, 94vw); max-height: 88vh; border-radius: 12px; padding: 24px; color: inherit; box-shadow: 0 16px 64px #122f3133 }
+dialog::backdrop { background: #102b2b85 }
+dialog h2 { font-size: 23px }
+label { display: block; margin: 16px 0; font-weight: 600; font-size: 14px }
+input, textarea { display: block; width: 100%; margin-top: 5px; padding: 8px 10px; border: 1px solid #b6c9bf; border-radius: 5px; color: inherit; font-weight: 400 }
+textarea { resize: vertical }
+.diff { background: #edf4ed; border-radius: 6px; padding: 8px 14px; font-size: 13px; overflow-wrap: anywhere }
+.diff ul { padding-left: 16px }
+dialog footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 22px }
+.primary, .primary:hover { color: white; background: var(--green); border-color: var(--green) }
+@media(max-width: 640px) {
+  main { padding-top: 22px }
+  .metrics { padding: 14px 0 }
+  .metrics small { font-size: 11px }
+  th, td { padding: 10px 12px }
+  nav { padding: 0 14px; gap: 14px }
+  summary .sub { display: block; margin: 4px 0 0 16px }
+}

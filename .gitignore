@@ -30,6 +30,7 @@ go.work.sum
 
 # build output
 /gateway
+/gateway-admin
 
 .DS_Store
 */.DS_Store

@@ -68,6 +68,8 @@ routes:
     service: "my-api"
 ```
 
+独立的 React 运维控制台支持查看节点生效路由、发布 etcd 路由超时变更和回滚。启动方式见 [管理端使用说明](docs/gateway-admin.md)。
+
 ## 项目结构
 
 ```

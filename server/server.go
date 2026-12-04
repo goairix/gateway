@@ -22,7 +22,7 @@ type Server struct {
 	cfg        *config.Config
 	httpServer *http.Server
 	discovery  discovery.Discovery
-	handler    atomic.Value // 存储 http.Handler
+	handler    atomic.Pointer[servingState]
 	healthPath string
 	dispatcher *proxy.Dispatcher
 	leastConn  *loadbalancer.LeastConn
@@ -38,8 +38,7 @@ func New(cfg *config.Config, disc discovery.Discovery) *Server {
 		leastConn:  loadbalancer.NewLeastConn(),
 	}
 
-	h := s.buildHandler(cfg)
-	s.handler.Store(h)
+	s.activate(cfg)
 
 	readTimeout := cfg.Server.ReadTimeout
 	if readTimeout == 0 {
@@ -57,7 +56,7 @@ func New(cfg *config.Config, disc discovery.Discovery) *Server {
 	s.httpServer = &http.Server{
 		Addr: cfg.Server.Listen,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			s.handler.Load().(http.Handler).ServeHTTP(w, r)
+			s.handler.Load().handler.ServeHTTP(w, r)
 		}),
 		ReadTimeout:  readTimeout,
 		WriteTimeout: writeTimeout,
@@ -81,8 +80,7 @@ func (s *Server) Reload(newCfg *config.Config) {
 		)
 	}
 
-	h := s.buildHandler(newCfg)
-	s.handler.Store(h)
+	s.activate(newCfg)
 	slog.Info("配置热更新完成", "routes", len(newCfg.Routes))
 }
 
