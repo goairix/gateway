@@ -2,7 +2,7 @@ import React, { Fragment, useCallback, useEffect, useRef, useState } from 'react
 import { createRoot } from 'react-dom/client'
 import { FilterChoices, Icon, Search, Metrics, Chart, Loads, fmt } from './widgets'
 import { trafficWindow, serviceInventory, instancePolicy, routeRole } from './telemetry'
-import { Access, Login } from './access'
+import { Login } from './login'
 import Services, { ServiceImpact } from './services'
 import RouteTrial from './route-trial'
 import HistoryDetails from './history-details'
@@ -294,8 +294,7 @@ function ChangeDialog({ draft, state, close, saved, refreshError }) {
   const [preview, setPreview] = useState(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const needed = draft.record ? 'config.rollback' : draft.control ? 'services.control' : 'routes.publish'
-  const stale = state.version !== draft.version || !state.writable || !state.user.permissions.includes(needed)
+  const stale = state.version !== draft.version || !state.writable
   const rollback = Boolean(draft.record)
   const operation = rollback ? '回滚' : actions[draft.operation]
   const hasFields = ['create', 'update'].includes(draft.operation)
@@ -396,7 +395,7 @@ function ChangeDialog({ draft, state, close, saved, refreshError }) {
               disabled={stale || busy}
               mode={state.mode}
               environment={state.environment}
-              writable={state.writable && state.user.permissions.includes('cases.manage')}
+              writable={state.writable}
               initialPath={(state.route_prefix || '') + (draft.route?.prefix || '/')}
               draft={
                 validChange
@@ -468,7 +467,6 @@ const pages = {
   nodes: '节点状态',
   traffic: '流量监控',
   history: '发布记录',
-  access: '账号与权限',
 }
 
 function locationView() {
@@ -480,7 +478,7 @@ function locationView() {
   }
 }
 
-function RoutePage({ routes, selected, change, manageCases, version, globalPrefix, mode, environment }) {
+function RoutePage({ routes, selected, change, version, globalPrefix, mode, environment }) {
   const [search, setSearch] = useState(''),
     [protocol, setProtocol] = useState('')
   const list = routes.filter(
@@ -535,7 +533,7 @@ function RoutePage({ routes, selected, change, manageCases, version, globalPrefi
           api={api}
           mode={mode}
           environment={environment}
-          writable={manageCases}
+          writable={!!change}
           version={version}
           initialPath={(globalPrefix || '') + (list[0]?.prefix || '/')}
         />
@@ -886,7 +884,6 @@ function App({ initialUser, signedOut }) {
     nodes = state?.nodes || [],
     history = state?.history || []
   const user = state?.user || initialUser
-  const can = (key) => user.permissions.includes(key)
   const writable = state?.mode === 'etcd' && state.writable
   const [leaving, setLeaving] = useState(false)
   async function logout() {
@@ -919,14 +916,12 @@ function App({ initialUser, signedOut }) {
           <b>网关运维台</b>
         </a>
         <nav aria-label="主导航">
-          {Object.entries(pages)
-            .filter(([id]) => id !== 'access' || can('access.manage'))
-            .map(([id, title]) => (
-              <a href={'#' + id} key={id} aria-current={page === id ? 'page' : undefined}>
-                <Icon name={id} />
-                {title}
-              </a>
-            ))}
+          {Object.entries(pages).map(([id, title]) => (
+            <a href={'#' + id} key={id} aria-current={page === id ? 'page' : undefined}>
+              <Icon name={id} />
+              {title}
+            </a>
+          ))}
         </nav>
         {state && (
           <div className="railfoot">
@@ -950,7 +945,6 @@ function App({ initialUser, signedOut }) {
               </span>
             )}
             <b>{user.name}</b>
-            <span className="user-role">{user.role}</span>
             <button onClick={logout} disabled={leaving}>
               退出登录
             </button>
@@ -960,18 +954,14 @@ function App({ initialUser, signedOut }) {
           <div className="pagehead">
             <div>
               <h1>{page === 'overview' ? '网关总览' : pages[page]}</h1>
-              {page !== 'access' && (
-                <p className="sub">
-                  {updated ? '上次成功刷新 ' + updated + ' · 每 5 秒轮询' : '正在读取网关状态'}
-                </p>
-              )}
+              <p className="sub">
+                {updated ? '上次成功刷新 ' + updated + ' · 每 5 秒轮询' : '正在读取网关状态'}
+              </p>
             </div>
-            {page !== 'access' && (
-              <button onClick={refresh}>
-                <Icon name="refresh" size={15} />
-                刷新状态
-              </button>
-            )}
+            <button onClick={refresh}>
+              <Icon name="refresh" size={15} />
+              刷新状态
+            </button>
           </div>
           {error && (
             <div role="alert" className="error">
@@ -979,13 +969,7 @@ function App({ initialUser, signedOut }) {
               {state && '。当前显示上次成功读取的数据。'}
             </div>
           )}
-          {page === 'access' &&
-            (can('access.manage') ? (
-              <Access api={api} refreshUser={refresh} />
-            ) : (
-              <p className="card empty">当前账号无权管理账号与角色</p>
-            ))}
-          {configError && page !== 'access' && (
+          {configError && (
             <div role="alert" className="error">
               配置源不可用 · {configError}
             </div>
@@ -1043,8 +1027,7 @@ function App({ initialUser, signedOut }) {
                       globalPrefix={state.route_prefix}
                       routes={routes}
                       selected={view.service}
-                      change={writable && can('routes.publish') && startChange}
-                      manageCases={writable && can('cases.manage')}
+                      change={writable && startChange}
                     />
                   )}
                   <ConfigInfo state={state} collapsible />
@@ -1054,7 +1037,7 @@ function App({ initialUser, signedOut }) {
                 <Services
                   inventory={inventory}
                   nodes={nodes}
-                  canWrite={writable && can('services.control')}
+                  canWrite={writable}
                   configError={configError}
                   control={(operation, service, instanceID, weight) => {
                     setNotice('')
@@ -1067,7 +1050,7 @@ function App({ initialUser, signedOut }) {
                       version: state.version,
                     })
                   }}
-                  create={writable && can('routes.publish') && ((name) => startChange('create', null, name))}
+                  create={writable && ((name) => startChange('create', null, name))}
                   openRoutes={(name) => {
                     window.location.hash = 'routes?service=' + encodeURIComponent(name)
                   }}
@@ -1126,11 +1109,7 @@ function App({ initialUser, signedOut }) {
                 ) : (
                   <HistoryPage
                     history={history}
-                    rollback={
-                      writable &&
-                      can('config.rollback') &&
-                      ((record) => setDraft({ record, version: state.version }))
-                    }
+                    rollback={writable && ((record) => setDraft({ record, version: state.version }))}
                   />
                 ))}
               {draft && (

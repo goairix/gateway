@@ -1413,18 +1413,6 @@ dialog .diff {
 .account-bar button {
   padding: 4px 9px;
 }
-.account-bar .user-role {
-  color: var(--muted);
-}
-.access-panel .segment button {
-  padding: 6px 10px;
-}
-dialog .access-grants {
-  padding: 10px 0;
-}
-.access-grants legend {
-  font-weight: 600;
-}
 @media (max-width: 640px) {
   .topbar:has(.account-bar) {
     height: auto;

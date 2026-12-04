@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 
 const paths = {
-  access: "M16 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2 M14 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M17 5a4 4 0 0 1 0 8 M20 21v-2a4 4 0 0 0-3-4",
   overview: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
   routes: 'M4 6h8a4 4 0 0 1 4 4v8 M12 15l4 4 4-4 M4 18h3a4 4 0 0 0 4-4V6',
   services: 'M3 7l9-5 9 5-9 5z M3 12l9 5 9-5 M3 17l9 5 9-5',

@@ -51,7 +51,7 @@ func TestCaseEndpointsReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := (Console{Store: s, Identity: testIdentity(t, "admin", "admin", "view", "view")}).Handler()
+	h := (Console{Store: s, Identity: testIdentity(t, "admin", "admin")}).Handler()
 	request := func(user, path, body string, code int) string {
 		t.Helper()
 		req := httptest.NewRequest("POST", "/api/cases/"+path, strings.NewReader(body))
@@ -64,18 +64,16 @@ func TestCaseEndpointsReadOnly(t *testing.T) {
 		}
 		return w.Body.String()
 	}
-	for _, user := range []string{"admin", "view"} {
-		request(user, "save", "{}", 403)
-		request(user, "delete", "{}", 403)
-	}
-	request("view", "run", `{"version":"stale"}`, 409)
+	request("admin", "save", "{}", 403)
+	request("admin", "delete", "{}", 403)
+	request("admin", "run", `{"version":"stale"}`, 409)
 	body := `{"version":"` + snap.Version + `","cases":[{"name":"missing","path":"/missing","expected":{"outcome":"unmatched"}},{"name":"lost","path":"/users","expected":{"outcome":"matched"}}]}`
 	var report struct {
 		Total       int
 		Differences []caseDifference
 	}
-	if err := json.Unmarshal([]byte(request("view", "run", body, 200)), &report); err != nil || report.Total != 2 || len(report.Differences) != 1 || report.Differences[0].Name != "lost" {
+	if err := json.Unmarshal([]byte(request("admin", "run", body, 200)), &report); err != nil || report.Total != 2 || len(report.Differences) != 1 || report.Differences[0].Name != "lost" {
 		t.Fatalf("%+v %v", report, err)
 	}
-	request("view", "run", strings.Replace(body, "/missing", "/x/../y", 1), 400)
+	request("admin", "run", strings.Replace(body, "/missing", "/x/../y", 1), 400)
 }

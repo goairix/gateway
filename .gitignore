@@ -41,5 +41,4 @@ go.work.sum
 .codex
 
 # Local gateway-admin credentials
-gateway-admin-accounts.json
-gateway-admin-accounts.json.lock
+gateway-admin-account.json

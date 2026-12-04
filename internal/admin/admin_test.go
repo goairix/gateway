@@ -21,7 +21,7 @@ func TestStaticIsReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	h := Console{Store: store, Identity: testIdentity(t, "ops", "secret", "viewer", "")}.Handler()
+	h := Console{Store: store, Identity: testIdentity(t, "ops", "secret")}.Handler()
 	for _, tc := range []struct {
 		method, path string
 		code         int

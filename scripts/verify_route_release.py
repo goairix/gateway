@@ -134,7 +134,8 @@ def verify(tmp, resources):
         node_configs.append(path)
 
     env = {k: v for k, v in os.environ.items() if not k.startswith(("GATEWAY_", "CONFIG_CENTER_"))}
-    env.update(GATEWAY_ADMIN_PASSWORD="test-password", GATEWAY_STATUS_TOKEN="test-status-token",
+    (tmp / "gateway-admin-account.json").write_text(json.dumps({"username": "operator", "password": "test-password"}))
+    env.update(GATEWAY_STATUS_TOKEN="test-status-token",
                NO_PROXY="*", no_proxy="*")
 
     def launch(binary, *args):
@@ -151,19 +152,13 @@ def verify(tmp, resources):
     def gateway(i):
         return launch("gateway", "-config", node_configs[i], "-status-listen", status_addrs[i])
 
-    def api(path, body=None, expected=200, auth=BASIC):
-        raw = request(f"http://{admin_addr}/api/{path}", body, auth, expected)
+    def api(path, body=None, expected=200):
+        raw = request(f"http://{admin_addr}/api/{path}", body, BASIC, expected)
         return json.loads(raw) if expected == 200 else raw
 
     console = admin(static)
     state = eventually(lambda: api("state"))
     assert state["mode"] == "static" and not state["writable"], state
-    # Provision an account in static mode, then reuse it after restarting against etcd.
-    api("access", {"revision": api("access")["revision"], "action": "create_role",
-                   "name": "publisher", "permissions": ["routes.publish"]})
-    api("access", {"revision": api("access")["revision"], "action": "create_user",
-                   "name": "releaser", "role": "publisher", "password": "release-test-password"})
-    publisher = "Basic " + base64.b64encode(b"releaser:release-test-password").decode()
     orig = static.read_bytes()
     draft = {"route": "users", "timeout": "8s", "reason": "exercise timeout"}
     fields = {"name": "catalog", "prefix": "/catalog", "service": "users", "type": "http",
@@ -225,14 +220,9 @@ def verify(tmp, resources):
     change = {**draft, "version": before["version"]}
     assert api("preview", change)["changes"]
     assert api("state")["version"] == before["version"]
-    api("publish", {"operation": "service_pause", "service": "users"}, 403, publisher)
-    api("rollback", {"rollback_id": "placeholder"}, 403, publisher)
-    api("preview", {"rollback_id": "placeholder"}, 403, publisher)
-    api("cases/save", {}, 403, publisher)
-    api("access", expected=403, auth=publisher)
-    assert api("publish", change, auth=publisher)["ok"]
+    assert api("publish", change)["ok"]
     after = eventually(lambda: check_nodes("8s"))
-    assert after["history"][0]["actor"] == "releaser"
+    assert after["history"][0]["actor"] == "operator"
     api("publish", change, 409)
     assert api("state")["version"] == after["version"]
     traffic(data_addrs[1], 200)

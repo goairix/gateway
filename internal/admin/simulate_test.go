@@ -31,7 +31,7 @@ routes:
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := (Console{Store: store, Identity: testIdentity(t, "admin", "secret", "view", "ro")}).Handler()
+	handler := (Console{Store: store, Identity: testIdentity(t, "admin", "secret")}).Handler()
 	trial := func(path, version string, draft any, want int) map[string]trialResult {
 		t.Helper()
 		body, err := json.Marshal(map[string]any{"path": path, "version": version, "draft": draft})
@@ -39,7 +39,7 @@ routes:
 			t.Fatal(err)
 		}
 		req := httptest.NewRequest("POST", "/api/routes/simulate", strings.NewReader(string(body)))
-		req.SetBasicAuth("view", "ro")
+		req.SetBasicAuth("admin", "secret")
 		req.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, req)

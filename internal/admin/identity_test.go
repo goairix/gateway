@@ -12,19 +12,25 @@ import (
 	"time"
 )
 
-func testIdentity(t *testing.T, user, pwd, viewer, vpwd string) *Identity {
+func testIdentity(t *testing.T, user, password string) *Identity {
 	t.Helper()
-	id, err := OpenIdentity(filepath.Join(t.TempDir(), "accounts.json"), user, pwd, viewer, vpwd)
+	path := filepath.Join(t.TempDir(), "account.json")
+	data, err := json.Marshal(credentials{user, password})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { id.Close() })
+	if err := os.WriteFile(path, data, 0400); err != nil {
+		t.Fatal(err)
+	}
+	id, err := OpenIdentity(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return id
 }
-
-func TestAccessLifecycle(t *testing.T) {
-	id := testIdentity(t, "ops", "bootstrap", "viewer", "reader")
-	h := Console{Identity: id, Store: &Store{path: filepath.Join(t.TempDir(), "missing")}}.Handler()
+func TestSessionLifecycle(t *testing.T) {
+	id := testIdentity(t, "ops", "bootstrap")
+	h := Console{Identity: id}.Handler()
 	request := func(method, path string, body any, cookie *http.Cookie, code int) *httptest.ResponseRecorder {
 		t.Helper()
 		raw, _ := json.Marshal(body)
@@ -43,47 +49,22 @@ func TestAccessLifecycle(t *testing.T) {
 	login := func(name, pwd string) *http.Cookie {
 		return request("POST", "login", map[string]string{"username": name, "password": pwd}, nil, 200).Result().Cookies()[0]
 	}
-	request("GET", "access", nil, nil, 401)
+	request("GET", "session", nil, nil, 401)
 	request("POST", "login", map[string]string{"username": "ops", "password": "wrong"}, nil, 401)
 	admin := login("ops", "bootstrap")
 	if !admin.HttpOnly || admin.SameSite != http.SameSiteStrictMode || admin.Path != "/api/" {
 		t.Fatal("unexpected cookie flags")
 	}
-	viewer := login("viewer", "reader")
-	request("POST", "access", accessChange{}, viewer, 403)
-	request("GET", "access", nil, viewer, 403)
-	change := func(cmd accessChange, code int) {
-		t.Helper()
-		cmd.Revision = id.data.Revision
-		request("POST", "access", cmd, admin, code)
+	session := request("GET", "session", nil, admin, 200)
+	if strings.TrimSpace(session.Body.String()) != `{"name":"ops"}` {
+		t.Fatal(session.Body)
 	}
-	change(accessChange{Action: "create_role", Name: "发布员", Permissions: []string{routesWrite}}, 200)
-	change(accessChange{Action: "create_user", Name: "alex", Role: "发布员", Password: "initial-password"}, 200)
-	change(accessChange{Action: "delete_role", Name: "发布员"}, 409)
-	token := login("alex", "initial-password")
-	request("POST", "cases/save", nil, token, 403)
-	d := request("GET", "session", nil, token, 200)
-	if !strings.Contains(d.Body.String(), routesWrite) {
-		t.Fatal(d.Body)
-	}
-	change(accessChange{Action: "update_role", Name: "发布员", Permissions: []string{casesWrite}}, 200)
-	request("POST", "publish", nil, token, 403)
-	d = request("GET", "session", nil, token, 200)
-	if strings.Contains(d.Body.String(), routesWrite) || !strings.Contains(d.Body.String(), casesWrite) {
-		t.Fatal(d.Body)
-	}
-	change(accessChange{Action: "update_user", Name: "alex", Role: "发布员", Password: "replacement-password"}, 200)
-	request("GET", "session", nil, token, 401)
-	request("POST", "login", map[string]string{"username": "alex", "password": "initial-password"}, nil, 401)
-	token = login("alex", "replacement-password")
-	change(accessChange{Action: "update_user", Name: "alex", Role: "只读", Disabled: true}, 200)
-	request("GET", "session", nil, token, 401)
-	request("POST", "login", map[string]string{"username": "alex", "password": "replacement-password"}, nil, 401)
-	change(accessChange{Action: "delete_user", Name: "alex"}, 200)
-	change(accessChange{Action: "delete_role", Name: "发布员"}, 200)
-	change(accessChange{Action: "delete_user", Name: "ops"}, 409)
-	change(accessChange{Action: "update_role", Name: "只读", Permissions: grants}, 400)
-	request("POST", "access", accessChange{Revision: "old"}, admin, 409)
+	request("GET", "access", nil, admin, 404)
+	request("POST", "access", nil, admin, 405)
+	request("POST", "login", credentials{"viewer", "bootstrap"}, nil, 401)
+	id.sessions[admin.Value] = time.Now().Add(-time.Minute)
+	request("GET", "session", nil, admin, 401)
+	admin = login("ops", "bootstrap")
 	r := httptest.NewRequest("POST", "https://ops.example/api/logout", nil)
 	r.Header.Set("Origin", "https://other.example")
 	r.AddCookie(admin)
@@ -95,42 +76,43 @@ func TestAccessLifecycle(t *testing.T) {
 	request("GET", "session", nil, admin, 200)
 	request("POST", "logout", nil, admin, 200)
 	request("GET", "session", nil, admin, 401)
-	s := id.sessions[viewer.Value]
-	s.expires = time.Now().Add(-time.Minute)
-	id.sessions[viewer.Value] = s
-	request("GET", "session", nil, viewer, 401)
 }
-func TestIdentityReopen(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "accounts.json")
-	id, err := OpenIdentity(path, "ops", "first-secret", "", "")
-	if err != nil {
+func TestAccountFileRequiredAndReadOnly(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "account.json")
+	if _, err := OpenIdentity(path); err == nil {
+		t.Fatal("missing account accepted")
+	}
+	for _, raw := range []string{`{}`, `{"username":"ops","password":" "}`, `{"roles":{},"users":{}}`, `{"username":"ops","password":"pw"} {}`} {
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenIdentity(path); err == nil {
+			t.Fatal("invalid configuration accepted")
+		}
+	}
+	raw := []byte(`{"username":"ops","password":"configured-secret"}`)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := OpenIdentity(path, "ops", "second", "", ""); err == nil {
-		t.Fatal("same database concurrently opened")
-	}
-	_, err = id.changeAccess("ops", accessChange{Revision: id.data.Revision, Action: "update_user", Name: "ops", Role: "管理员", Password: "new-secret-password"})
-	if err != nil {
+	if err := os.Chmod(path, 0400); err != nil {
 		t.Fatal(err)
 	}
-	if err := id.Close(); err != nil {
+	if err := os.Chmod(dir, 0500); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(path)
-	if err != nil || bytes.Contains(data, []byte("new-secret-password")) {
-		t.Fatal("bad password storage", err)
+	defer os.Chmod(dir, 0700)
+	for range 2 {
+		if _, err := OpenIdentity(path); err != nil {
+			t.Fatal(err)
+		}
 	}
-	id, err = OpenIdentity(path, "ops", "first-secret", "", "")
-	if err != nil {
-		t.Fatal(err)
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatal("unexpected files", err)
 	}
-	defer id.Close()
-	p, _, _ := id.passwordLogin("ops", "first-secret", false)
-	if p.Name != "" {
-		t.Fatal("bootstrap reset password")
-	}
-	p, _, _ = id.passwordLogin("ops", "new-secret-password", false)
-	if p.Name != "ops" {
-		t.Fatal("account not persisted")
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(raw, got) {
+		t.Fatal("account file changed", err)
 	}
 }
