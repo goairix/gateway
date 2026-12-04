@@ -1,0 +1,40 @@
+services:
+  gateway:
+    image: gateway:local
+    build:
+      context: ../..
+      dockerfile: deploy/docker/gateway.Dockerfile
+      args:
+        GO_IMAGE: ${GO_IMAGE:-golang:1.26.11-alpine}
+    command: ["-config=/etc/gateway/gateway.yaml", "-status-listen=:9101"]
+    environment:
+      GATEWAY_STATUS_TOKEN: ${GATEWAY_STATUS_TOKEN:?Set GATEWAY_STATUS_TOKEN}
+    volumes:
+      - ../../gateway.yaml:/etc/gateway/gateway.yaml:ro
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-8080}:8080"
+    restart: unless-stopped
+    stop_grace_period: 35s
+  gateway-admin:
+    image: gateway-admin:local
+    build:
+      context: ../..
+      dockerfile: deploy/docker/gateway-admin.Dockerfile
+      args:
+        GO_IMAGE: ${GO_IMAGE:-golang:1.26.11-alpine}
+    command: ["-nodes=gateway=http://gateway:9101"]
+    environment:
+      GATEWAY_STATUS_TOKEN: ${GATEWAY_STATUS_TOKEN:?Set GATEWAY_STATUS_TOKEN}
+    volumes:
+      - ../../gateway.yaml:/etc/gateway/gateway.yaml:ro
+    secrets:
+      - source: admin-account
+        target: /run/secrets/gateway-admin/account.json
+    ports:
+      - "127.0.0.1:${GATEWAY_ADMIN_PORT:-9090}:9090"
+    read_only: true
+    restart: unless-stopped
+
+secrets:
+  admin-account:
+    file: ${GATEWAY_ADMIN_ACCOUNT_FILE:?Set GATEWAY_ADMIN_ACCOUNT_FILE to the account JSON path}

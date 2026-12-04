@@ -25,7 +25,7 @@ type Console struct {
 	Environment, Token string
 	Identity           *Identity
 	SecureCookie       bool
-	Nodes              []Node
+	Nodes              func(context.Context) ([]Node, error)
 }
 
 func respond(w http.ResponseWriter, status int, value any) {
@@ -80,7 +80,7 @@ func (c Console) state(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c Console) loadState(ctx context.Context) ([]byte, error) {
-	observations := make(chan []nodeState, 1)
+	observations := make(chan nodeObservation, 1)
 	go func() { observations <- c.pollNodes(ctx) }()
 	snap, err := c.Store.Read(ctx)
 	var configError string
@@ -90,7 +90,8 @@ func (c Console) loadState(ctx context.Context) ([]byte, error) {
 		configError = "读取配置源失败，请检查连接和配置"
 	}
 	routes := config.SummarizeRoutes(snap.Routes)
-	nodes := <-observations
+	observation := <-observations
+	nodes := observation.nodes
 	for i := range nodes {
 		nodes[i].confirm(snap, routes)
 	}
@@ -101,6 +102,7 @@ func (c Console) loadState(ctx context.Context) ([]byte, error) {
 		"configuration_error": configError, "service_controls": snap.ServiceControls,
 		"auth_schemes": snap.AuthSchemes, "route_prefix": snap.RoutePrefix,
 		"routes": routes, "nodes": nodes, "history": snap.History,
+		"node_discovery_error": observation.discoveryError,
 	})
 }
 

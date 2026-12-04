@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"syscall"
@@ -45,6 +47,40 @@ func ParseNodes(value string) ([]Node, error) {
 	return nodes, nil
 }
 
+// NewNodeSource resolves DNS at observation time so replica changes need no admin restart.
+func NewNodeSource(entries, dnsAddress string) (func(context.Context) ([]Node, error), error) {
+	if dnsAddress == "" {
+		nodes, err := ParseNodes(entries)
+		if err != nil {
+			return nil, err
+		}
+		return func(context.Context) ([]Node, error) { return nodes, nil }, nil
+	}
+	if entries != "" {
+		return nil, errors.New("-nodes 与 -nodes-dns 只能设置一个")
+	}
+	host, port, err := net.SplitHostPort(dnsAddress)
+	number, portErr := strconv.ParseUint(port, 10, 16)
+	if err != nil || host == "" || portErr != nil || number == 0 {
+		return nil, errors.New("-nodes-dns 需要服务名和有效端口")
+	}
+	return func(ctx context.Context) ([]Node, error) {
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+		for i, ip := range ips {
+			ips[i] = ip.Unmap()
+		}
+		slices.SortFunc(ips, netip.Addr.Compare)
+		nodes := make([]Node, 0, len(ips))
+		for _, ip := range slices.Compact(ips) {
+			nodes = append(nodes, Node{Name: ip.String(), URL: "http://" + net.JoinHostPort(ip.String(), port) + "/routes/status"})
+		}
+		return nodes, nil
+	}, nil
+}
+
 type nodeState struct {
 	Diagnostic  string   `json:"diagnostic,omitempty"`
 	Differences []string `json:"differences,omitempty"`
@@ -55,14 +91,32 @@ type nodeState struct {
 
 var nodeClient = &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
-func (c Console) pollNodes(ctx context.Context) []nodeState {
-	states := make([]nodeState, len(c.Nodes))
+type nodeObservation struct {
+	nodes          []nodeState
+	discoveryError string
+}
+
+func (c Console) pollNodes(ctx context.Context) nodeObservation {
+	result := nodeObservation{nodes: []nodeState{}}
+	if c.Nodes == nil {
+		return result
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	nodes, err := c.Nodes(lookupCtx)
+	cancel()
+	if err != nil {
+		slog.Warn("管理端节点发现失败", "error", err)
+		result.discoveryError = "无法获取节点地址，请检查网关副本数和状态服务的 DNS。"
+		return result
+	}
+	states := make([]nodeState, len(nodes))
 	var group sync.WaitGroup
-	for i, node := range c.Nodes {
+	for i, node := range nodes {
 		group.Go(func() { states[i] = c.inspectNode(ctx, node) })
 	}
 	group.Wait()
-	return states
+	result.nodes = states
+	return result
 }
 
 func (c Console) inspectNode(ctx context.Context, node Node) nodeState {

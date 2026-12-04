@@ -969,6 +969,7 @@ function App({ initialUser, signedOut }) {
               {state && '。当前显示上次成功读取的数据。'}
             </div>
           )}
+          {state?.node_discovery_error && <div role="alert" className="error">{state.node_discovery_error}</div>}
           {configError && (
             <div role="alert" className="error">
               配置源不可用 · {configError}

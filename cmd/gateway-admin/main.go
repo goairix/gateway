@@ -21,19 +21,20 @@ func main() {
 	addr := flag.String("listen", "127.0.0.1:9090", "管理端监听地址")
 	environment := flag.String("environment", "local", "环境名称")
 	nodes := flag.String("nodes", "", "逗号分隔的 名称=http(s)://节点状态地址")
+	nodesDNS := flag.String("nodes-dns", "", "通过 DNS 发现节点状态端点（服务名:端口），与 -nodes 互斥")
 	account := flag.String("account-file", "", "只读管理员配置，默认使用网关配置旁的 gateway-admin-account.json")
 	secureCookie := flag.Bool("secure-cookie", false, "HTTPS 反向代理后启用 Secure 会话 Cookie")
 	flag.Parse()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if err := run(ctx, *path, *addr, *environment, *nodes, *account, *secureCookie); err != nil {
+	if err := run(ctx, *path, *addr, *environment, *nodes, *nodesDNS, *account, *secureCookie); err != nil {
 		slog.Error("管理端退出", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, path, addr, env, nodes, account string, secureCookie bool) error {
-	targets, err := admin.ParseNodes(nodes)
+func run(ctx context.Context, path, addr, env, nodes, nodesDNS, account string, secureCookie bool) error {
+	targets, err := admin.NewNodeSource(nodes, nodesDNS)
 	if err != nil {
 		return err
 	}

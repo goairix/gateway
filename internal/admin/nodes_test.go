@@ -30,11 +30,11 @@ func TestNodeConfirmationUsesEachRunningSnapshot(t *testing.T) {
 	defer a.Close()
 	defer b.Close()
 	offline.Close()
-	nodes, err := ParseNodes("a=" + a.URL + ",b=" + b.URL + ",c=" + offline.URL)
+	nodes, err := NewNodeSource("a="+a.URL+",b="+b.URL+",c="+offline.URL, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := (Console{Nodes: nodes, Token: "token"}).pollNodes(context.Background())
+	got := (Console{Nodes: nodes, Token: "token"}).pollNodes(context.Background()).nodes
 	for i := range got {
 		got[i].confirm(Snapshot{Digest: digest}, config.SummarizeRoutes(routes))
 	}
@@ -60,7 +60,7 @@ func TestConfigReadFailureStillShowsLiveNodes(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(server.RouteStatus{Digest: config.RouteDigest(nil), AppliedAt: time.Now().UTC(), Traffic: &server.TrafficSnapshot{Active: 4}})
 	}))
 	defer live.Close()
-	targets, err := ParseNodes("edge=" + live.URL)
+	targets, err := NewNodeSource("edge="+live.URL, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,6 +140,26 @@ func TestCanaryDiffDistinguishesUnknownAndKnownEmpty(t *testing.T) {
 		got := routeDifferences(want, []config.RouteSummary{{Name: "api", CanaryServices: tc.candidates}})
 		if tc.message == "" && len(got) != 0 || tc.message != "" && (len(got) != 1 || !strings.Contains(got[0], tc.message)) {
 			t.Fatalf("candidates %#v: %v", tc.candidates, got)
+		}
+	}
+}
+
+func TestDNSNodeSource(t *testing.T) {
+	for _, tc := range []struct{ address, name string }{
+		{"127.0.0.1:9101", "127.0.0.1"}, {"[::1]:9101", "::1"},
+	} {
+		resolve, err := NewNodeSource("", tc.address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes, err := resolve(t.Context())
+		if err != nil || len(nodes) != 1 || nodes[0] != (Node{Name: tc.name, URL: "http://" + tc.address + "/routes/status"}) {
+			t.Fatalf("%s: %v, %v", tc.address, nodes, err)
+		}
+	}
+	for _, tc := range [][2]string{{"", ""}, {"a=http://localhost", "gateway:9101"}, {"", "gateway"}, {"", ":9101"}, {"", "gateway:65536"}} {
+		if _, err := NewNodeSource(tc[0], tc[1]); err == nil {
+			t.Errorf("accepted %q", tc)
 		}
 	}
 }

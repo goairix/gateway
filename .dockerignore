@@ -1,0 +1,10 @@
+**
+!go.mod
+!go.sum
+!/gateway.yaml
+!**/*.go
+**/*_test.go
+sdk/
+!internal/admin/web/dist/**
+sdk/**
+internal/admin/web/node_modules/**

@@ -21,6 +21,8 @@ go build -o gateway-admin ./cmd/gateway-admin
   -nodes a=http://127.0.0.1:9101,b=http://127.0.0.1:9102
 ```
 
+Docker Compose 通过 `-nodes=gateway=http://gateway:9101` 查询单个网关。Kubernetes 通过 `-nodes-dns=gateway-nodes:9101` 解析无头 Service，在每次采集时逐个查询各副本。
+
 ## 管理员配置与登录
 
 管理端启动时读取一个 JSON 文件，使用其中的唯一账号登录。默认路径是网关引导配置旁的 `gateway-admin-account.json`，也可传入 `-account-file /run/secrets/gateway-admin/account.json`。文件结构如下，请将密码占位符替换为实际随机密码，并限制文件的读取权限。

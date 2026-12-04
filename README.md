@@ -70,6 +70,13 @@ routes:
 
 React 运维控制台提供集群总览、路由管理、服务和实例管理、节点状态、流量监控及发布历史。在 etcd 环境可发布路由、暂停服务、上下线实例和调整权重，逐节点核对生效情况并回滚。静态配置只读。启动方式见 [管理端使用说明](docs/gateway-admin.md)。
 
+## 部署
+
+网关和管理端分别构建镜像，均内置同一份[根目录配置](gateway.yaml)。Kubernetes 默认读取镜像内的配置，Docker Compose 使用宿主机文件覆盖。管理员账号在部署时提供。
+
+- [Docker Compose 部署](deploy/docker/README.md) · 单机运行一个网关和一个管理端。
+- [Kubernetes 部署](deploy/k8s/README.md) · 无状态 Deployment 支持并行扩缩容，管理端自动发现网关副本。
+
 ## 项目结构
 
 ```
