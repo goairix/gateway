@@ -2,6 +2,7 @@ package etcd_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"sync/atomic"
@@ -124,6 +125,31 @@ func TestRegistrationDiscoveryLifecycle(t *testing.T) {
 	}
 	healthy.Store(true)
 	waitFor("healthy instance restored with latest payload", func() bool { return visible(8090) })
+	// 重试相同的发布请求应保留运维设置的摘流状态和权重。
+	resp, err := probe.Get(ctx, key)
+	if err != nil || len(resp.Kvs) != 1 {
+		t.Fatalf("read live registration: %v, %v", resp, err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(resp.Kvs[0].Value, &record); err != nil {
+		t.Fatal(err)
+	}
+	record["status"], record["weight"] = "down", 7
+	data, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit, err := probe.Put(ctx, key, string(data), clientv3.WithIgnoreLease())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor("administratively drained", func() bool { return visible(0) })
+	if _, err := r.Register(ctx, inst); err != nil {
+		t.Fatal(err)
+	}
+	if lease, revision := state(); lease != resp.Kvs[0].Lease || revision != edit.Header.Revision {
+		t.Fatal("duplicate registration overwrote administrative state")
+	}
 	if err := r.Deregister(ctx, inst); err != nil {
 		t.Fatal(err)
 	}
