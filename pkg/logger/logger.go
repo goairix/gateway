@@ -4,8 +4,7 @@ import (
 	"context"
 	"sync/atomic"
 
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/trace"
+	"github.com/goairix/observability/otelzap"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -63,30 +62,8 @@ func (l *logger) log(ctx context.Context, level zapcore.Level, message string, f
 		}
 	}
 
-	zapFields = appendTrace(ctx, zapFields)
-	if l.export {
-		// otelzap reads the context, while local encoders skip this field.
-		zapFields = append(zapFields, zap.Field{Type: zapcore.SkipType, Interface: ctx})
-	}
+	zapFields = otelzap.AppendTraceFields(ctx, zapFields, l.export)
 	check.Write(zapFields...)
-}
-
-func appendTrace(ctx context.Context, fields []zap.Field) []zap.Field {
-	span := trace.SpanFromContext(ctx)
-	sc := span.SpanContext()
-	if sc.HasTraceID() {
-		fields = append(fields, zap.String("trace_id", sc.TraceID().String()))
-	}
-	if sc.HasSpanID() {
-		fields = append(fields, zap.String("span_id", sc.SpanID().String()))
-	}
-	if spanIns, ok := span.(sdktrace.ReadWriteSpan); ok {
-		fields = append(fields, zap.String("span_name", spanIns.Name()))
-		if parent := spanIns.Parent(); parent.HasSpanID() {
-			fields = append(fields, zap.String("parent_span_id", parent.SpanID().String()))
-		}
-	}
-	return fields
 }
 
 func Debug(ctx context.Context, message string, fields ...Field) {

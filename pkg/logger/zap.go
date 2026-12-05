@@ -1,13 +1,12 @@
 package logger
 
 import (
-	"context"
 	"io"
 	"os"
 	"time"
 
+	"github.com/goairix/observability/otelzap"
 	rotateLogs "github.com/lestrrat-go/file-rotatelogs"
-	"go.opentelemetry.io/contrib/bridges/otelzap"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -42,24 +41,7 @@ func newZapLogger(debug bool, level zapcore.Level, provider otellog.LoggerProvid
 		output = zapcore.NewMultiWriteSyncer(zapcore.AddSync(os.Stdout), output)
 	}
 	core := zapcore.NewCore(zapcore.NewJSONEncoder(zapEncoderConfig), output, level)
-	opts := []zap.Option{zap.AddCaller(), zap.AddStacktrace(zap.WarnLevel)}
-	if provider != nil {
-		remote := otelzap.NewCore(scope, otelzap.WithLoggerProvider(provider))
-		core = zapcore.NewTee(core, remote)
-		opts = append(opts, zap.IncreaseLevel(level))
-	}
-	if flusher, ok := provider.(interface{ ForceFlush(context.Context) error }); ok {
-		// Fatal exits and an unrecovered panic skips the provider's shutdown.
-		opts = append(opts, zap.Hooks(func(entry zapcore.Entry) error {
-			if entry.Level < zapcore.PanicLevel {
-				return nil
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			return flusher.ForceFlush(ctx)
-		}))
-	}
-	raw := zap.New(core, opts...)
+	raw := otelzap.New(core, scope, provider, zap.AddCaller(), zap.AddStacktrace(zap.WarnLevel))
 	return &logger{raw: raw, caller: raw.WithOptions(zap.AddCallerSkip(2)), export: provider != nil}, fileWriter, nil
 }
 
