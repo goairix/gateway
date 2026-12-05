@@ -22,6 +22,8 @@ export GATEWAY_STATUS_TOKEN="$(cat "$secret_dir/status-token")"
 
 ## 启动和检查
 
+使用 etcd 发现时，先汇总本次部署和已有进程的实际注册前缀。在发布流水线中运行 `go run ./cmd/registry-preflight < registry-prefixes.json`，成功后继续部署。[清单格式与环境变量](../../docs/usage.md#发布前核对注册前缀)
+
 ```sh
 docker compose -f deploy/docker/compose.yaml up -d --build
 curl -fsS http://127.0.0.1:8080/health

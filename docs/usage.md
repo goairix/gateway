@@ -259,7 +259,7 @@ func watchService(ctx context.Context, registry *etcd.Registry, name string, con
 }
 ```
 
-仅需连接地址时，使用 `host, port, ok, err := set.SelectEndpoint()`；空集合返回 `ok == false`。它与 `Select` 共享所选策略的轮询进度。需要版本、权重或元数据时使用 `Select`，返回的实例可由调用方独立修改。重复注册同一实例时，传入相同的服务名和实例 ID；首次省略 ID 时，应保留 `Register` 返回的 ID。
+仅需连接地址时，使用 `host, port, ok, err := set.SelectEndpoint()`；空集合返回 `ok == false`。HTTP SDK 返回记录中的原始 `host`，IPv6 旧记录可能为 `::1` 或 `[::1]`，新写入的 IPv6 记录使用方括号以便旧网关转发。它与 `Select` 共享所选策略的轮询进度。需要版本、权重或元数据时使用 `Select`，返回的实例可由调用方独立修改。重复注册同一实例时，传入相同的服务名和实例 ID；首次省略 ID 时，应保留 `Register` 返回的 ID。
 
 ---
 
@@ -363,3 +363,26 @@ CONFIG_CENTER_ETCD_TIMEOUT=5s
 ```
 
 已有的进程环境变量优先于 `.env`。两者都可以覆盖配置中心与本地 YAML 中对应的配置项。
+
+## 发布前核对注册前缀
+
+同一 etcd 集群内，HTTP 和 gRPC 前缀必须分属不同目录。旧网关会读取 HTTP 前缀下的所有 key。发布前把所有仍在运行和即将部署的发布者、订阅者各列一行。同一集群不同域名或节点地址都填写同一个集群标识，可用 `etcdctl endpoint status -w json` 的 `header.cluster_id` 核对。
+
+从渲染后的 Compose 或 Pod 配置、挂载的配置文件、远端配置和进程环境确认最终生效值。网关读取 `discovery.etcd.prefix`，配置中有该项时可由 `GATEWAY_DISCOVERY_ETCD_PREFIX` 覆盖。应用的 HTTP 发布读取 `gateway.etcd.prefix` 或 `GATEWAY_ETCD_PREFIX`，gRPC 读取 `etcd.grpc.key_prefix` 或 `GRPC_ETCD_PREFIX`。也要列出 SDK 或 RPC 代码显式传入的命名空间。HTTP 与 gRPC 采用各自缺省值时填空字符串，分别对应 `/services/` 和 `/grpc/`。SDK 显式使用 `WithPrefix("")` 时填 `/`。HTTP 相对前缀和重复的斜杠均按原样填写，以匹配旧进程读写的实际 key。
+
+例如，准备 `registry-prefixes.json` 并在部署前执行校验。相同目录或一方包含另一方时，命令退出码非零，发布流程应停止。
+
+```json
+[
+  {"cluster":"prod-1","process":"gateway-old","protocol":"http","prefix":"/services/"},
+  {"cluster":"prod-1","process":"orders-http","protocol":"http","prefix":"/services/"},
+  {"cluster":"prod-1","process":"files-grpc","protocol":"grpc","prefix":"/app/"},
+  {"cluster":"prod-1","process":"files-grpc-client","protocol":"grpc","prefix":"/app/"}
+]
+```
+
+```sh
+go run ./cmd/registry-preflight < registry-prefixes.json
+```
+
+发布后从网关管理清单核对 HTTP 服务端口、版本与状态，通过网关发起一次 HTTP 请求。再由独立的 gRPC 客户端解析同集群中的服务名并调用，其端口应与 gRPC listener 一致。

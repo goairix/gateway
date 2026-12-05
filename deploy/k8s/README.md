@@ -27,6 +27,8 @@ kubectl -n gateway-system create secret generic gateway-admin-account \
 
 ## 部署和检查
 
+使用 etcd 发现时，先汇总本次部署和已有进程的实际注册前缀。在发布流水线中运行 `go run ./cmd/registry-preflight < registry-prefixes.json`，成功后继续部署。[清单格式与环境变量](../../docs/usage.md#发布前核对注册前缀)
+
 ```sh
 kubectl -n gateway-system apply -f deploy/k8s/gateway.yaml -f deploy/k8s/gateway-admin.yaml
 kubectl -n gateway-system rollout status deployment/gateway

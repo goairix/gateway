@@ -1,8 +1,10 @@
 package discovery
 
 import (
-	"fmt"
 	"maps"
+	"net"
+	"strconv"
+	"strings"
 )
 
 // 服务实例状态常量
@@ -34,7 +36,11 @@ func (si ServiceInstance) controlID() string {
 
 // Addr 返回 host:port 格式的地址
 func (si ServiceInstance) Addr() string {
-	return fmt.Sprintf("%s:%d", si.Host, si.Port)
+	host := si.Host
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return net.JoinHostPort(host, strconv.Itoa(si.Port))
 }
 
 // IsAvailable 判断实例是否可接收新流量

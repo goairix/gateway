@@ -77,9 +77,18 @@ def stop(process):
 
 
 def verify(tmp, resources):
-    for binary in ("gateway", "gateway-admin"):
+    for binary in ("gateway", "gateway-admin", "registry-preflight"):
         subprocess.run(["go", "build", "-o", tmp / binary, "./cmd/" + binary],
                        cwd=ROOT, env={**os.environ, "GOWORK": "off"}, check=True)
+
+    # Legacy gateways watch the entire configured directory.
+    bindings = [{"cluster": "integration", "process": "gateway", "protocol": "http", "prefix": "/integration/services"},
+                {"cluster": "integration", "process": "grpc-service", "protocol": "grpc", "prefix": "/integration/grpc"}]
+    subprocess.run([tmp / "registry-preflight"], input=json.dumps(bindings), text=True, check=True)
+    for conflict in ("/integration/services", "/integration/services/nested"):
+        bindings[1]["prefix"] = conflict
+        check = subprocess.run([tmp / "registry-preflight"], input=json.dumps(bindings), text=True, capture_output=True)
+        assert check.returncode != 0 and "overlap" in check.stderr, check
 
     cid = subprocess.check_output([
         "docker", "run", "-d", "--rm", "-p", "127.0.0.1::2379", IMAGE,

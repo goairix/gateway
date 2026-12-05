@@ -7,8 +7,7 @@ import (
 	"testing"
 
 	"github.com/goairix/gateway/config"
-	"go.etcd.io/etcd/api/v3/mvccpb"
-	clientv3 "go.etcd.io/etcd/client/v3"
+	"github.com/goairix/registry"
 )
 
 func TestStaticInventory(t *testing.T) {
@@ -38,15 +37,15 @@ func TestStaticInventory(t *testing.T) {
 }
 
 func TestEtcdInventoryKeepsAllStatusesAndUsesRegistryKey(t *testing.T) {
-	d := &EtcdDiscovery{prefix: "/services/", instances: make(map[string]serviceInstances)}
-	put := func(key, value string) {
-		d.handleEvent(t.Context(), &clientv3.Event{Type: clientv3.EventTypePut, Kv: &mvccpb.KeyValue{Key: []byte(key), Value: []byte(value)}})
-	}
-	put("/services/users/z", `{"service_name":"other","id":"wrong","status":"down","version":"v2","weight":3,"host":"localhost","port":81}`)
-	put("/services/users/a", `{}`)
-	put("/services/other/c", `{}`)
+	d := &EtcdDiscovery{}
+	snapshot := registry.Snapshot{Instances: []registry.Instance{
+		{Scope: registry.Scope{Name: "users"}, ID: "z", Status: "down", Address: "localhost:81", Version: "v2", Weight: 3},
+		{Scope: registry.Scope{Name: "users"}, ID: "a", Address: "localhost:80"},
+		{Scope: registry.Scope{Name: "other"}, ID: "c", Address: "localhost:82"},
+	}}
+	d.apply(snapshot)
 	inv := d.Inventory()
-	if inv.Source != "etcd" || inv.Available || len(inv.Services) != 2 || inv.Services[0].Name != "other" || inv.Services[1].Name != "users" {
+	if inv.Source != "etcd" || !inv.Available || len(inv.Services) != 2 || inv.Services[0].Name != "other" || inv.Services[1].Name != "users" {
 		t.Fatal(inv)
 	}
 	instances := inv.Services[1].Instances
@@ -61,12 +60,10 @@ func TestEtcdInventoryKeepsAllStatusesAndUsesRegistryKey(t *testing.T) {
 		}
 	})
 	for range 50 {
-		put("/services/users/z", `{"status":"up"}`)
+		snapshot.Instances[0].Status = "up"
+		d.apply(snapshot)
 	}
 	readers.Wait()
-	d.mu.Lock()
-	d.available = true
-	d.mu.Unlock()
 	if !d.Inventory().Available || instances[1] != wantDown || d.Inventory().Services[1].Instances[1].Status != StatusUp {
 		t.Fatal(inv, d.Inventory())
 	}
