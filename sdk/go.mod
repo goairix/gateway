@@ -3,8 +3,9 @@ module github.com/goairix/gateway/sdk
 go 1.26.11
 
 require (
+	github.com/goairix/registry v0.1.0
+	github.com/goairix/registry/backend/etcd v0.1.0
 	github.com/google/uuid v1.6.0
-	go.etcd.io/etcd/api/v3 v3.6.8
 	go.etcd.io/etcd/client/v3 v3.6.8
 )
 
@@ -14,6 +15,7 @@ require (
 	github.com/gogo/protobuf v1.3.2 // indirect
 	github.com/golang/protobuf v1.5.4 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.26.3 // indirect
+	go.etcd.io/etcd/api/v3 v3.6.8 // indirect
 	go.etcd.io/etcd/client/pkg/v3 v3.6.8 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	go.uber.org/zap v1.27.0 // indirect

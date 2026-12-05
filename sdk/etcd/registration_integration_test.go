@@ -45,10 +45,12 @@ func TestRegistrationDiscoveryLifecycle(t *testing.T) {
 	}
 	defer probe.Close()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
 	inst := sdk.ServiceInstance{Name: "orders", ID: "one", Host: "localhost", Port: 8000}
-	set, release, err := r.SubscribeInstances(ctx, inst.Name)
+	subCtx, cancelSub := context.WithCancel(ctx)
+	set, release, err := r.SubscribeInstances(subCtx, inst.Name)
+	cancelSub()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,11 +88,18 @@ func TestRegistrationDiscoveryLifecycle(t *testing.T) {
 		}
 		return ok && host == inst.Host && got == port
 	}
-	if _, err := r.Register(ctx, inst); err != nil {
+	registerCtx, cancelRegister := context.WithCancel(ctx)
+	_, err = r.Register(registerCtx, inst)
+	cancelRegister()
+	if err != nil {
 		t.Fatal(err)
 	}
 	waitFor("registered", func() bool { return visible(8000) })
 	original, rev := state()
+	time.Sleep(4 * time.Second)
+	if lease, updated := state(); original == 0 || lease != original || updated != rev {
+		t.Fatal("canceling the initial context stopped lease renewal")
+	}
 	if _, err := r.Register(ctx, inst); err != nil {
 		t.Fatal(err)
 	}
@@ -154,4 +163,193 @@ func TestRegistrationDiscoveryLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor("deregistered", func() bool { lease, _ := state(); return lease == 0 && visible(0) })
+}
+
+func TestSubscribedEndpointsFilterStatus(t *testing.T) {
+	endpoint := os.Getenv("GATEWAY_SDK_TEST_ETCD")
+	if endpoint == "" {
+		t.Skip("requires GATEWAY_SDK_TEST_ETCD")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	probe, err := clientv3.New(clientv3.Config{Endpoints: []string{endpoint}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	prefix := "/gateway-sdk-tests/" + uuid.NewString() + "/"
+	key := prefix + "orders/one"
+	defer func() {
+		cleanup, done := context.WithTimeout(context.Background(), 2*time.Second)
+		defer done()
+		_, err := probe.Delete(cleanup, key)
+		if err != nil {
+			t.Error(err)
+		}
+	}()
+	put := func(status string) {
+		t.Helper()
+		if _, err := probe.Put(ctx, key, `{"host":"localhost","port":8080,"status":"`+status+`"}`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("down")
+	r, err := etcd.NewRegistry([]string{endpoint}, etcd.WithPrefix(prefix))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	set, release, err := r.SubscribeInstances(ctx, "orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	check := func(up bool) {
+		t.Helper()
+		for {
+			host, port, ok, err := set.SelectEndpoint()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if up == ok && (!ok || (host == "localhost" && port == 8080)) {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("up=%t: %v", up, set.All())
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	check(false)
+	for _, status := range []string{"up", "down", "up", ""} {
+		put(status)
+		check(status != "down")
+	}
+}
+
+func TestSDKReturnsStoredIPv6Host(t *testing.T) {
+	endpoint := os.Getenv("GATEWAY_SDK_TEST_ETCD")
+	if endpoint == "" {
+		t.Skip("requires GATEWAY_SDK_TEST_ETCD")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	prefix := "/gateway-sdk-tests/" + uuid.NewString() + "/"
+	key := prefix + "orders/one"
+	probe, err := clientv3.New(clientv3.Config{Endpoints: []string{endpoint}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	defer func() {
+		cleanup, done := context.WithTimeout(context.Background(), 2*time.Second)
+		defer done()
+		if _, err := probe.Delete(cleanup, key); err != nil {
+			t.Error(err)
+		}
+	}()
+	r, err := etcd.NewRegistry([]string{endpoint}, etcd.WithPrefix(prefix))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	set, release, err := r.SubscribeInstances(ctx, "orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	for _, host := range []string{"::1", "[::1]"} {
+		if _, err := probe.Put(ctx, key, `{"host":"`+host+`","port":8080}`); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			got, port, ok, err := set.SelectEndpoint()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok && got == host && port == 8080 {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("stored %q, selected %q", host, got)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+}
+
+func TestHealthCheckMayCloseRegistry(t *testing.T) {
+	endpoint := os.Getenv("GATEWAY_SDK_TEST_ETCD")
+	if endpoint == "" {
+		t.Skip("requires GATEWAY_SDK_TEST_ETCD")
+	}
+	done := make(chan error, 1)
+	var r *etcd.Registry
+	r, err := etcd.NewRegistry([]string{endpoint}, etcd.WithPrefix("/gateway-sdk-tests/"+uuid.NewString()), etcd.WithHealthChecker(func(ctx context.Context) error {
+		done <- r.Close()
+		return ctx.Err()
+	}, 20*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := r.Register(t.Context(), sdk.ServiceInstance{Name: "probe", Host: "localhost", Port: 80}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close called by health probe blocked")
+	}
+}
+
+func TestLegacyHTTPKeyAndBracketedHost(t *testing.T) {
+	endpoint := os.Getenv("GATEWAY_SDK_TEST_ETCD")
+	if endpoint == "" {
+		t.Skip("requires GATEWAY_SDK_TEST_ETCD")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	probe, err := clientv3.New(clientv3.Config{Endpoints: []string{endpoint}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	for _, prefix := range []string{"", "tenant-" + uuid.NewString() + "//services"} {
+		t.Run("prefix="+prefix, func(t *testing.T) {
+			r, err := etcd.NewRegistry([]string{endpoint}, etcd.WithPrefix(prefix))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			i := sdk.ServiceInstance{Name: "sdk-test-" + uuid.NewString(), ID: "one", Host: "[::1]", Port: 8080}
+			got, err := r.Register(ctx, i)
+			if err != nil || got.Host != i.Host {
+				t.Fatalf("Register() = %+v, %v", got, err)
+			}
+			key := prefix + "/" + i.Name + "/" + i.ID
+			resp, err := probe.Get(ctx, key)
+			if err != nil || len(resp.Kvs) != 1 {
+				t.Fatalf("missing legacy key %q: %+v, %v", key, resp, err)
+			}
+			var wire struct{ Host string }
+			if err := json.Unmarshal(resp.Kvs[0].Value, &wire); err != nil || wire.Host != i.Host {
+				t.Fatalf("wire host = %q, %v", wire.Host, err)
+			}
+			set, release, err := r.SubscribeInstances(ctx, i.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			host, port, ok, err := set.SelectEndpoint()
+			if !ok || err != nil || port != i.Port || host != i.Host {
+				t.Fatal(host, port, ok, err)
+			}
+		})
+	}
 }
