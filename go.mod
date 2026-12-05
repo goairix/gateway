@@ -5,7 +5,7 @@ go 1.26.11
 require (
 	github.com/goairix/config v0.1.0
 	github.com/goairix/config/source/etcd v0.1.0
-	github.com/goairix/observability v0.1.2-0.20261205052428-00bdfacbfc87
+	github.com/goairix/observability v0.1.2
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/gorilla/websocket v1.5.3
 	github.com/joho/godotenv v1.5.1
