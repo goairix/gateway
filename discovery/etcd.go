@@ -382,6 +382,6 @@ func (d *EtcdDiscovery) Stop() error {
 func (d *EtcdDiscovery) Ping(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	_, err := d.client.Get(ctx, "ping")
+	_, err := d.client.Get(ctx, d.prefix, clientv3.WithPrefix(), clientv3.WithKeysOnly(), clientv3.WithLimit(1))
 	return err
 }
