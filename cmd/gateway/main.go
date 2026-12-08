@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -66,9 +67,6 @@ func run(ctx context.Context, path, statusAddr string) (err error) {
 		return err
 	}
 	app.server = server.New(app.cfg, app.discovery)
-	if err := result.Watch(ctx, app.server.Reload); err != nil {
-		return fmt.Errorf("启动配置监听: %w", err)
-	}
 	serveErr := make(chan error, 2)
 	if statusAddr != "" {
 		token := os.Getenv("GATEWAY_STATUS_TOKEN")
@@ -83,9 +81,16 @@ func run(ctx context.Context, path, statusAddr string) (err error) {
 		defer status.Close()
 		go func() { serveErr <- status.Serve(listener) }()
 	}
+	public, err := net.Listen("tcp", cmp.Or(app.cfg.Server.Listen, ":http"))
+	if err != nil {
+		return fmt.Errorf("启动网关监听: %w", err)
+	}
+	go func() { serveErr <- app.server.Serve(public) }()
+	if err := result.WatchApplied(ctx, app.server.ReloadApplied); err != nil {
+		return fmt.Errorf("启动配置监听: %w", err)
+	}
 	app.printStartupInfo()
 
-	go func() { serveErr <- app.server.Start() }()
 	select {
 	case err := <-serveErr:
 		if errors.Is(err, http.ErrServerClosed) {

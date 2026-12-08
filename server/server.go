@@ -4,7 +4,9 @@ package server
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
+	"reflect"
 	"sync/atomic"
 	"time"
 
@@ -67,21 +69,39 @@ func New(cfg *config.Config, disc discovery.Discovery) *Server {
 
 // Reload 热更新配置，重建请求处理管线并原子替换
 func (s *Server) Reload(newCfg *config.Config) {
-	if newCfg.Server.Listen != s.cfg.Server.Listen {
-		slog.Warn("server.listen 变更需要重启才能生效",
-			"current", s.cfg.Server.Listen,
-			"new", newCfg.Server.Listen,
-		)
-	}
-	if newCfg.Discovery.Type != s.cfg.Discovery.Type {
-		slog.Warn("discovery.type 变更需要重启才能生效",
-			"current", s.cfg.Discovery.Type,
-			"new", newCfg.Discovery.Type,
-		)
-	}
+	_, _ = s.ReloadApplied(newCfg)
+}
 
+// ReloadApplied activates the request pipeline and identifies resources still using their startup settings.
+func (s *Server) ReloadApplied(newCfg *config.Config) ([]string, error) {
 	s.activate(newCfg)
+	var pending []string
+	for _, setting := range []struct {
+		name    string
+		changed bool
+	}{
+		{"server.listen", newCfg.Server.Listen != s.cfg.Server.Listen},
+		{"server.read_timeout", newCfg.Server.ReadTimeout != s.cfg.Server.ReadTimeout},
+		{"server.write_timeout", newCfg.Server.WriteTimeout != s.cfg.Server.WriteTimeout},
+		{"server.idle_timeout", newCfg.Server.IdleTimeout != s.cfg.Server.IdleTimeout},
+		{"server.shutdown_timeout", newCfg.Server.ShutdownTimeout != s.cfg.Server.ShutdownTimeout},
+		{"discovery", !reflect.DeepEqual(newCfg.Discovery, s.cfg.Discovery)},
+		{"config_center", !reflect.DeepEqual(newCfg.ConfigCenter, s.cfg.ConfigCenter)},
+		{"health.path", newCfg.Health.Path != s.cfg.Health.Path},
+		{"log", newCfg.Log != s.cfg.Log},
+		{"telemetry", newCfg.Telemetry != s.cfg.Telemetry},
+		{"metrics.enabled", newCfg.Metrics.Enabled != s.cfg.Metrics.Enabled},
+		{"metrics.exporter", newCfg.Metrics.Exporter != s.cfg.Metrics.Exporter},
+	} {
+		if setting.changed {
+			pending = append(pending, setting.name)
+		}
+	}
+	if len(pending) > 0 {
+		slog.Warn("配置变更需要重启才能生效", "fields", pending)
+	}
 	slog.Info("配置热更新完成", "routes", len(newCfg.Routes))
+	return pending, nil
 }
 
 // buildHandler 根据配置构建完整的请求处理管线
@@ -159,6 +179,12 @@ func (s *Server) buildHandler(cfg *config.Config, traffic *trafficHistory) http.
 func (s *Server) Start() error {
 	slog.Info("网关启动", "addr", s.cfg.Server.Listen)
 	return s.httpServer.ListenAndServe()
+}
+
+// Serve accepts requests on a listener already bound during startup.
+func (s *Server) Serve(listener net.Listener) error {
+	slog.Info("网关启动", "addr", listener.Addr())
+	return s.httpServer.Serve(listener)
 }
 
 // Shutdown 优雅关闭 HTTP 服务器

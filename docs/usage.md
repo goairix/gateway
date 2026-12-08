@@ -31,7 +31,9 @@ config_center:
 
 共享配置库将 etcd key 中的 YAML 合并到本地配置，环境变量优先。也可在进程环境或 `.env` 中设置 `CONFIG_CENTER_TYPE`、`CONFIG_CENTER_ETCD_ENDPOINTS` 和 `CONFIG_CENTER_ETCD_KEY`。兼容旧的 `GATEWAY_CONFIG_CENTER_*` 名称，显式设置的 `CONFIG_CENTER_*` 优先。使用 etcd 用户名或密码时，请使用 HTTPS 端点。
 
-启动时 etcd 暂不可用或 key 不存在，网关使用本地配置并继续监听。有效更新会替换路由及其中间件；无效更新保留上一次配置，删除远端 key 后恢复本地配置。监听地址、服务发现连接及遥测导出设置在重启时生效。
+启动时 etcd 暂不可用或 key 不存在，网关使用本地配置并继续监听。有效更新会替换路由及其中间件；无效更新保留上一次配置，删除远端 key 后恢复本地配置。监听地址、HTTP 服务器超时、健康检查路径、配置中心、服务发现、日志及遥测导出设置在重启时生效。
+
+部署时可将 `GOAIRIX_CONFIG_STATUS_FILE` 指向现有可写目录中的文件。网关在监听端口绑定成功后写入首次回执。远端更新包含启动配置变更时，路由等可热更新的部分仍会生效，整体状态为 `restart_required`。
 
 ---
 

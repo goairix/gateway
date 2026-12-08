@@ -3,8 +3,8 @@ module github.com/goairix/gateway
 go 1.26.11
 
 require (
-	github.com/goairix/config v0.1.0
-	github.com/goairix/config/source/etcd v0.1.0
+	github.com/goairix/config v0.2.0
+	github.com/goairix/config/source/etcd v0.2.0
 	github.com/goairix/observability v0.1.2
 	github.com/goairix/registry v0.1.0
 	github.com/goairix/registry/backend/etcd v0.1.0

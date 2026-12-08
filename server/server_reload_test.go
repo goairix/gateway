@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -69,5 +70,33 @@ func TestServer_Reload(t *testing.T) {
 	srv.httpServer.Handler.ServeHTTP(w, req)
 	if w.Code == http.StatusNotFound {
 		t.Error("Reload 后新路由不应返回 404")
+	}
+}
+
+func TestReloadAppliedDistinguishesRequestAndStartupSettings(t *testing.T) {
+	startup := &config.Config{Health: config.HealthConfig{Path: "/health"}}
+	srv := New(startup, &mockDiscovery{})
+	next := *startup
+	next.Server.RoutePrefix = "/v2"
+	next.Metrics.AdminTrafficEnabled = true
+	next.Server.Listen = ":9009"
+	next.Discovery.Static = &config.StaticDiscoveryConfig{}
+	keys, err := srv.ReloadApplied(&next)
+	if err != nil || !slices.Equal(keys, []string{"server.listen", "discovery"}) {
+		t.Fatalf("pending fields %v, error %v", keys, err)
+	}
+	active := srv.handler.Load().status
+	if *active.RoutePrefix != "/v2" || !*active.TrafficEnabled {
+		t.Fatalf("request settings were not activated: %+v", active)
+	}
+	next.Server.Listen = startup.Server.Listen
+	keys, err = srv.ReloadApplied(&next)
+	if err != nil || !slices.Equal(keys, []string{"discovery"}) {
+		t.Fatalf("outstanding fields %v, error %v", keys, err)
+	}
+	next.Discovery = startup.Discovery
+	keys, err = srv.ReloadApplied(&next)
+	if err != nil || len(keys) != 0 {
+		t.Fatalf("reverted startup settings still pending: %v, %v", keys, err)
 	}
 }
