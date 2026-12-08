@@ -2,11 +2,14 @@ package config
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	configclient "github.com/goairix/config"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
@@ -61,7 +64,12 @@ func TestGatewayEtcdReload(t *testing.T) {
 	}
 	check(r.Config, "remote")
 	updates := make(chan *Config, 4)
-	if err := r.Watch(ctx, func(cfg *Config) { updates <- cfg }); err != nil {
+	receipt := filepath.Join(t.TempDir(), "receipt.json")
+	t.Setenv("GOAIRIX_CONFIG_STATUS_FILE", receipt)
+	if err := r.WatchApplied(ctx, func(cfg *Config) ([]string, error) {
+		updates <- cfg
+		return nil, nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	next := func(want string) {
@@ -73,12 +81,41 @@ func TestGatewayEtcdReload(t *testing.T) {
 			t.Fatalf("waiting for route %q: %v", want, ctx.Err())
 		}
 	}
-	if _, err := client.Put(ctx, key, "routes: [{name: updated}]"); err != nil {
+	accepted, err := client.Put(ctx, key, "routes: [{name: updated}]")
+	if err != nil {
 		t.Fatal(err)
 	}
 	next("updated")
-	if _, err := client.Put(ctx, key, "routes: ["); err != nil {
-		t.Fatal(err)
+	for _, invalid := range []string{
+		"routes: [",
+		"routes: [{name: unprotected, middleware: {auth: {scheme: missing}}}]",
+		"rate_limit: {storage: redis}\nroutes: [{name: downgraded, middleware: {rate_limit: {enabled: true}}}]",
+	} {
+		rejected, err := client.Put(ctx, key, invalid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for {
+			data, err := os.ReadFile(receipt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var status configclient.Adoption
+			if err := json.Unmarshal(data, &status); err != nil {
+				t.Fatal(err)
+			}
+			if status.ObservedRevision == rejected.Header.Revision {
+				if status.State != "rejected" || status.AppliedRevision != accepted.Header.Revision {
+					t.Fatalf("unexpected receipt after rejected update: %+v", status)
+				}
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for rejection receipt")
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
 	}
 	if _, err := client.Delete(ctx, key); err != nil {
 		t.Fatal(err)

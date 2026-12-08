@@ -25,7 +25,7 @@ func decodedChange(t *testing.T, input string) Change {
 }
 
 func TestRouteCRUDPreservesFieldsAndAuthRules(t *testing.T) {
-	local := []byte("auth_schemes: {ops: {type: jwt, jwt: {secret: sample-only}}}\n")
+	local := []byte("auth_schemes: {ops: {type: jwt, jwt: {header: Authorization, algorithms: [HS256], secret: sample-only}}}\n")
 	remote := []byte(`routes:
   - name: api
     service: users
@@ -180,7 +180,7 @@ func TestDeleteLastInheritedRouteAndRollbackToEmpty(t *testing.T) {
 }
 
 func TestDeleteOrRemoveReferencedYamlAnchors(t *testing.T) {
-	local := []byte("auth_schemes: {ops: {type: jwt, jwt: {secret: testing}}}")
+	local := []byte("auth_schemes: {ops: {type: jwt, jwt: {header: Authorization, algorithms: [HS256], secret: testing}}}")
 	remote := []byte("routes: [{name: a, prefix: /a, service: s, middleware: {auth: &a {scheme: ops}}}, {name: b, prefix: /b, service: s, middleware: {auth: *a}}]")
 	for _, input := range []string{
 		`{"operation":"delete","route":"a"}`,

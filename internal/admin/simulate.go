@@ -75,7 +75,7 @@ func (m *trialMatcher) matchTrial(u url.URL) trialResult {
 	result := trialResult{Outcome: "matched", Route: route.Name, Prefix: route.Prefix, Service: route.Service, AuthMode: "none"}
 	if a := route.Middleware.Auth; a != nil {
 		result.AuthScheme = a.Scheme
-		if slices.Contains(d.AuthSchemes, a.Scheme) {
+		if !a.RequiresScheme() || slices.Contains(d.AuthSchemes, a.Scheme) {
 			result.AuthMode = a.ResolveMode(u.Path, route.Prefix)
 		} else {
 			result.AuthMode = "unavailable"

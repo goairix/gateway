@@ -54,6 +54,10 @@ func LoadCenterEnv() error {
 }
 
 func decodeConfig(v *viper.Viper) (*Config, error) {
+	return decodeSettings(v, true)
+}
+
+func decodeSettings(v *viper.Viper, fullDocument bool) (*Config, error) {
 	v.SetEnvPrefix("GATEWAY")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AutomaticEnv()
@@ -84,6 +88,11 @@ func decodeConfig(v *viper.Viper) (*Config, error) {
 	}
 	if err := ValidateServiceControls(cfg.ServiceControls); err != nil {
 		return nil, err
+	}
+	if fullDocument {
+		if err := cfg.validateRoutePolicies(); err != nil {
+			return nil, err
+		}
 	}
 	applyRouteDefaults(cfg)
 	return cfg, nil

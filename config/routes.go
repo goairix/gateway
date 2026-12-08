@@ -12,9 +12,9 @@ import (
 	"github.com/spf13/viper"
 )
 
-// DecodeRoutes uses the same decoder and defaults as a gateway node.
+// DecodeRoutes decodes route-only history using runtime defaults. Its caller resolves scheme references.
 func DecodeRoutes(document []byte) ([]RouteConfig, error) {
-	cfg, err := DecodeDocument(document)
+	cfg, err := decodeDocument(document, false)
 	if err != nil {
 		return nil, err
 	}
@@ -23,12 +23,16 @@ func DecodeRoutes(document []byte) ([]RouteConfig, error) {
 
 // DecodeDocument decodes a merged gateway document using the runtime defaults and environment.
 func DecodeDocument(document []byte) (*Config, error) {
+	return decodeDocument(document, true)
+}
+
+func decodeDocument(document []byte, fullDocument bool) (*Config, error) {
 	v := viper.New()
 	v.SetConfigType("yaml")
 	if err := v.ReadConfig(bytes.NewReader(document)); err != nil {
 		return nil, err
 	}
-	return decodeConfig(v)
+	return decodeSettings(v, fullDocument)
 }
 
 func (s ServerConfig) EffectiveRoutePrefix() string {

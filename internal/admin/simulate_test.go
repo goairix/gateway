@@ -12,7 +12,7 @@ import (
 
 func TestReadOnlyRouteTrial(t *testing.T) {
 	const cfg = `server: {route_prefix: /v1}
-auth_schemes: {session: {type: jwt, jwt: {secret: never-return-me}}}
+auth_schemes: {session: {type: jwt, jwt: {header: Authorization, algorithms: [HS256], secret: never-return-me}}}
 routes:
   - {name: fallback, prefix: /, service: generic}
   - name: users

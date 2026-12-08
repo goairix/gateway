@@ -14,7 +14,7 @@ type undoFixture struct {
 
 func (u *undoFixture) doc() document {
 	u.t.Helper()
-	d, err := loadDocument([]byte("auth_schemes: {user: {type: jwt, jwt: {secret: private-secret}}}"), u.remote, 10)
+	d, err := loadDocument([]byte("auth_schemes: {user: {type: jwt, jwt: {header: Authorization, algorithms: [HS256], secret: private-secret}}}"), u.remote, 10)
 	if err != nil {
 		u.t.Fatal(err)
 	}

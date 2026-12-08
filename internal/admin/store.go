@@ -207,10 +207,8 @@ func loadDocument(local, remote []byte, revision int64) (document, error) {
 	d.Version = fmt.Sprintf("%d-%x", revision, sha256.Sum256(local))
 	d.History = []Record{}
 	d.AuthSchemes = []string{}
-	for name, raw := range d.effective.GetStringMap("auth_schemes") {
-		scheme, _ := raw.(map[string]any)
-		typ, _ := scheme["type"].(string)
-		if (typ == "jwt" || typ == "api_key" || typ == "oauth2") && scheme[typ] != nil {
+	for name, scheme := range cfg.AuthSchemes {
+		if scheme.Usable() {
 			d.AuthSchemes = append(d.AuthSchemes, name)
 		}
 	}
@@ -402,7 +400,7 @@ func (d *document) restore(data []byte) ([]string, error) {
 		return nil, errors.New("历史路由无效")
 	}
 	for _, r := range routes {
-		if a := r.Middleware.Auth; a != nil && !slices.Contains(d.AuthSchemes, a.Scheme) {
+		if a := r.Middleware.Auth; a.RequiresScheme() && !slices.Contains(d.AuthSchemes, a.Scheme) {
 			return nil, fmt.Errorf("%w：历史路由引用了不可用的认证方案", ErrInvalid)
 		}
 	}

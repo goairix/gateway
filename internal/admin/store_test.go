@@ -37,7 +37,7 @@ func TestInheritedRoutesOnlyCopiedIntoRemoteConfig(t *testing.T) {
 }
 
 func TestRollbackShowsProtectedChangesAndRequiresValidAuth(t *testing.T) {
-	local := []byte("auth_schemes: {users: {type: jwt, jwt: {secret: auth-secret}}}\n")
+	local := []byte("auth_schemes: {users: {type: jwt, jwt: {header: Authorization, algorithms: [HS256], secret: auth-secret}}}\n")
 	remote := []byte("routes:\n  - name: api\n    middleware: {auth: {scheme: users}}\n    future_setting: current-secret\nserver: {listen: ':9001'}\n")
 	d, err := loadDocument(local, remote, 3)
 	if err != nil {
@@ -155,7 +155,8 @@ func TestRenderPreservesUnrelatedYAML(t *testing.T) {
 }
 
 func TestPublishPatchesOnlyTimeoutNode(t *testing.T) {
-	const remote = `defaults: &defaults {auth: {scheme: users}}
+	const remote = `auth_schemes: {users: {type: api_key, api_key: {header: X-Api-Key}}}
+defaults: &defaults {auth: {scheme: users}}
 routes:
   - name: api # route comment
     middleware: *defaults

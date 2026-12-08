@@ -134,13 +134,11 @@ ip_filter:
 
 ```yaml
 rate_limit:
-  storage: "local"              # local（本地内存）或 redis
+  storage: "local"              # 本地内存
   algorithm: "sliding_window"   # 限流算法: sliding_window
-  # redis:                      # storage 为 redis 时需要配置
-  #   addr: "localhost:6379"
-  #   password: ""
-  #   db: 0
 ```
+
+任何路由启用限流时，选择 Redis 存储会导致配置校验失败。当前网关使用本地内存限流。
 
 路由级启用：
 
@@ -167,7 +165,7 @@ request_sign:
 
 ### auth_schemes — 认证方案
 
-支持三种认证类型：JWT、API Key、OAuth2。
+默认模式或子路径规则启用 `required`、`optional` 时，认证方案必须存在且可用。JWT 需要请求头、密钥以及 HS256、HS384 或 HS512 算法。API Key 需要指定请求头或查询参数，网关仅检查是否提供值。OAuth2 需要 HTTP 或 HTTPS 内省地址。无效配置会阻止启动，运行中的网关会保留上一版处理链。
 
 ```yaml
 auth_schemes:
