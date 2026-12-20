@@ -1,7 +1,9 @@
 ARG GO_IMAGE=golang:1.26.11-alpine
-FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build
+ARG BUILDER_IMAGE=${GO_IMAGE}
+FROM --platform=$BUILDPLATFORM ${BUILDER_IMAGE} AS build
+ARG GOPROXY=https://proxy.golang.org,direct
 WORKDIR /src
-ENV CGO_ENABLED=0 GOWORK=off
+ENV CGO_ENABLED=0 GOWORK=off GOPROXY=${GOPROXY} GOTOOLCHAIN=local
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download && go mod verify
 COPY . .
