@@ -39,3 +39,18 @@ curl -fsS http://127.0.0.1:8080/health
 docker compose -f deploy/docker/compose.yaml logs --tail=50
 docker compose -f deploy/docker/compose.yaml down
 ```
+
+## 单独构建网关镜像与自定义基础镜像
+
+如需单独构建网关镜像（例如在 `goairix stack build gateway` 或 CI 中使用），可直接使用仓库根目录的 [Dockerfile](../../Dockerfile)，并通过 `--build-arg` 指定私有仓库基础镜像与代理：
+
+```sh
+docker build \
+  --build-arg BUILDER_IMAGE=harbor.corp.internal/base/golang:1.26.11-alpine \
+  --build-arg RUNTIME_IMAGE=harbor.corp.internal/base/alpine:3.21 \
+  --build-arg ALPINE_MIRROR=mirrors.aliyun.com \
+  --build-arg GOPROXY=https://goproxy.cn,direct \
+  -t goairix/gateway:latest .
+```
+
+`deploy/docker/gateway.Dockerfile` 同样兼容 `BUILDER_IMAGE`（默认回落 `${GO_IMAGE}`）与 `GOPROXY` 构建参数。

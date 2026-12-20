@@ -24,10 +24,22 @@ curl -fsS http://127.0.0.1:8080/health
 
 | 方式 | 默认部署 | 管理端如何找到网关 |
 | --- | --- | --- |
+| [根目录 Dockerfile](Dockerfile) | 独立构建单镜像网关（非 root 运行，内置 `/health` 健康检查），支持 `BUILDER_IMAGE` / `RUNTIME_IMAGE` / `ALPINE_MIRROR` / `GOPROXY` 构建参数，可直接配合 `goairix stack build gateway` 使用。 | 单独部署管理端或按需配置状态端点。 |
 | [Docker Compose](deploy/docker/README.md) | 单机运行一个网关和一个管理端。宿主机 `127.0.0.1:8080` 直连网关，`127.0.0.1:9090` 访问管理端。 | 通过容器网络访问 `gateway:9101`。 |
 | [Kubernetes](deploy/k8s/README.md) | 网关使用 Deployment，默认两个副本，业务 Service 向就绪 Pod 分流。管理端单独部署。 | 通过无头 Service 发现各 Pod 的状态地址，随扩缩容和滚动更新调整。 |
 
-两个镜像都将仓库根目录的 `gateway.yaml` 复制到 `/etc/gateway/gateway.yaml`。Compose 默认在该路径挂载宿主机文件，Kubernetes 默认读取镜像内的文件。管理员账号与节点状态令牌在部署时单独提供。
+独立构建网关镜像示例（支持自定义私有仓库基础镜像）：
+
+```sh
+docker build \
+  --build-arg BUILDER_IMAGE=harbor.corp.internal/base/golang:1.26.11-alpine \
+  --build-arg RUNTIME_IMAGE=harbor.corp.internal/base/alpine:3.21 \
+  --build-arg ALPINE_MIRROR=mirrors.aliyun.com \
+  --build-arg GOPROXY=https://goproxy.cn,direct \
+  -t goairix/gateway:latest .
+```
+
+Compose 与 Kubernetes 的镜像都将仓库根目录的 `gateway.yaml` 复制到 `/etc/gateway/gateway.yaml`（根目录 `Dockerfile` 复制到 `/app/gateway.yaml`，可通过 `-config` 或挂载覆盖）。Compose 默认在该路径挂载宿主机文件，Kubernetes 默认读取镜像内的文件。管理员账号与节点状态令牌在部署时单独提供。
 
 ## 路由配置与服务发现
 
