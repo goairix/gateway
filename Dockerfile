@@ -40,8 +40,10 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=ssh \
     set -e; \
     trap 'rm -f /root/.netrc /root/.git-credentials /root/.gitconfig' EXIT; \
+    HTTPS_AUTH=0; \
     if [ -f /run/secrets/netrc ]; then \
         cp /run/secrets/netrc /root/.netrc && chmod 600 /root/.netrc; \
+        HTTPS_AUTH=1; \
     elif [ -n "${GIT_PRIVATE_HOST}" ] && [ -n "${GIT_PRIVATE_CRED}" ]; then \
         OLD_IFS="$IFS"; IFS=','; \
         for host in ${GIT_PRIVATE_HOST}; do \
@@ -50,12 +52,14 @@ RUN --mount=type=cache,target=/go/pkg/mod \
         done; \
         IFS="$OLD_IFS"; \
         chmod 600 /root/.netrc; \
+        HTTPS_AUTH=1; \
     fi; \
     if [ -f /run/secrets/git_credentials ]; then \
         cp /run/secrets/git_credentials /root/.git-credentials && chmod 600 /root/.git-credentials; \
         git config --global credential.helper 'store --file=/root/.git-credentials'; \
+        HTTPS_AUTH=1; \
     fi; \
-    if [ -n "${SSH_AUTH_SOCK:-}" ] && [ -n "${GIT_PRIVATE_HOST}" ]; then \
+    if [ "${HTTPS_AUTH}" = "0" ] && [ -n "${SSH_AUTH_SOCK:-}" ] && [ -n "${GIT_PRIVATE_HOST}" ] && ssh-add -l >/dev/null 2>&1; then \
         mkdir -p -m 0700 /root/.ssh; \
         OLD_IFS="$IFS"; IFS=','; \
         for host in ${GIT_PRIVATE_HOST}; do \
