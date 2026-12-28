@@ -100,6 +100,25 @@ func RecordRequestContext(ctx context.Context, route, method string, statusCode 
 	inst.requestDuration.Record(ctx, duration.Seconds(), metric.WithAttributeSet(attrs))
 }
 
+var (
+	connTypeOptHTTP = metric.WithAttributes(attribute.String("type", "http"))
+	connTypeOptSSE  = metric.WithAttributes(attribute.String("type", "sse"))
+	connTypeOptWS   = metric.WithAttributes(attribute.String("type", "ws"))
+)
+
+func connTypeOption(connType string) metric.AddOption {
+	switch connType {
+	case "http":
+		return connTypeOptHTTP
+	case "sse":
+		return connTypeOptSSE
+	case "ws":
+		return connTypeOptWS
+	default:
+		return metric.WithAttributes(attribute.String("type", connType))
+	}
+}
+
 // IncrActiveConn 增加指定类型的活跃连接数。
 func IncrActiveConn(connType string) {
 	IncrActiveConnContext(context.Background(), connType)
@@ -111,7 +130,7 @@ func IncrActiveConnContext(ctx context.Context, connType string) {
 	if inst == nil {
 		return
 	}
-	inst.activeConnections.Add(ctx, 1, metric.WithAttributes(attribute.String("type", connType)))
+	inst.activeConnections.Add(ctx, 1, connTypeOption(connType))
 }
 
 // DecrActiveConn 减少指定类型的活跃连接数。
@@ -125,7 +144,7 @@ func DecrActiveConnContext(ctx context.Context, connType string) {
 	if inst == nil {
 		return
 	}
-	inst.activeConnections.Add(ctx, -1, metric.WithAttributes(attribute.String("type", connType)))
+	inst.activeConnections.Add(ctx, -1, connTypeOption(connType))
 }
 
 // SetCircuitBreakerState 精确更新指定服务的熔断器当前状态（对旧状态减 1、新状态加 1，幂等无漂移）。

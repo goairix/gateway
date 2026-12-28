@@ -1,7 +1,7 @@
 package middleware
 
 import (
-	"hash/fnv"
+	"container/list"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -14,36 +14,54 @@ import (
 const (
 	rateLimitShards        = 64
 	defaultRateLimitMaxKey = 100000
-	maxInitialWindowCap    = 64
+	rateLimitIdleTTL       = 10 * time.Minute
 )
 
 type limiter interface {
 	allow(now time.Time) bool
 }
 
+// slidingWindowCounter 使用 O(1) 时间、O(1) 空间的双窗口加权滑动计数算法（固定约 40 字节/key），
+// 避免存储 []time.Time 在高 QPS + 大量 IP 场景下的 GB 级内存放大与 O(QPS) 锁内扫描。
 type slidingWindowCounter struct {
-	mu       sync.Mutex
-	requests []time.Time
-	qps      int
+	mu          sync.Mutex
+	qps         float64
+	windowStart int64 // 当前 1 秒窗口起点（UnixNano，向下对齐到秒）
+	currCount   int
+	prevCount   int
 }
 
 func (c *slidingWindowCounter) allow(now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	windowStart := now.Add(-time.Second)
-	valid := c.requests[:0]
-	for _, t := range c.requests {
-		if t.After(windowStart) {
-			valid = append(valid, t)
-		}
-	}
-	c.requests = valid
+	nowNs := now.UnixNano()
+	const secNs = int64(time.Second)
+	currWin := (nowNs / secNs) * secNs
 
-	if len(c.requests) >= c.qps {
+	if c.windowStart == 0 {
+		c.windowStart = currWin
+	} else if currWin > c.windowStart {
+		if currWin-c.windowStart == secNs {
+			c.prevCount = c.currCount
+		} else {
+			c.prevCount = 0
+		}
+		c.currCount = 0
+		c.windowStart = currWin
+	}
+
+	elapsedRatio := float64(nowNs-c.windowStart) / float64(secNs)
+	if elapsedRatio < 0 {
+		elapsedRatio = 0
+	} else if elapsedRatio > 1 {
+		elapsedRatio = 1
+	}
+	estimated := float64(c.prevCount)*(1.0-elapsedRatio) + float64(c.currCount)
+	if estimated+1.0 > c.qps+1e-9 {
 		return false
 	}
-	c.requests = append(c.requests, now)
+	c.currCount++
 	return true
 }
 
@@ -76,17 +94,18 @@ func (tb *tokenBucket) allow(now time.Time) bool {
 }
 
 type limiterEntry struct {
+	key        string
 	lim        limiter
 	lastAccess time.Time
 }
 
 type rateLimitShard struct {
-	mu          sync.Mutex
-	entries     map[string]*limiterEntry
-	nextCleanup time.Time
+	mu      sync.Mutex
+	entries map[string]*list.Element
+	lru     *list.List // front = 最近访问，back = 最久未访问，实现 O(1) 淘汰
 }
 
-// rateLimiter 使用 64 分片锁与容量上限，避免高并发单锁争用和 IP 轮换 OOM 攻击。
+// rateLimiter 使用 64 分片锁与每分片 O(1) LRU 容量上限，避免高并发单锁争用、满载全表扫描和 IP 轮换 OOM 攻击。
 type rateLimiter struct {
 	shards      [rateLimitShards]rateLimitShard
 	maxPerShard int
@@ -111,7 +130,6 @@ func newRateLimiter(globalCfg config.RateLimitConfig, routeCfg config.RouteRateL
 		maxPerShard = 1
 	}
 
-	now := time.Now()
 	keyBy := strings.ToLower(strings.TrimSpace(routeCfg.KeyBy))
 	if keyBy == "" {
 		keyBy = "ip"
@@ -125,16 +143,20 @@ func newRateLimiter(globalCfg config.RateLimitConfig, routeCfg config.RouteRateL
 		ipExtractor: ipExtractor,
 	}
 	for i := range rl.shards {
-		rl.shards[i].entries = make(map[string]*limiterEntry)
-		rl.shards[i].nextCleanup = now.Add(5 * time.Minute)
+		rl.shards[i].entries = make(map[string]*list.Element)
+		rl.shards[i].lru = list.New()
 	}
 	return rl
 }
 
+// shardIndex 使用零分配内联 FNV-1a 哈希计算分片下标。
 func shardIndex(key string) uint32 {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(key))
-	return h.Sum32() & (rateLimitShards - 1)
+	var h uint32 = 2166136261
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= 16777619
+	}
+	return h & (rateLimitShards - 1)
 }
 
 func (rl *rateLimiter) getLimiter(key string, now time.Time) (limiter, bool) {
@@ -142,41 +164,34 @@ func (rl *rateLimiter) getLimiter(key string, now time.Time) (limiter, bool) {
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
-	if !now.Before(shard.nextCleanup) {
-		for k, entry := range shard.entries {
-			if now.Sub(entry.lastAccess) > 10*time.Minute {
-				delete(shard.entries, k)
-			}
-		}
-		shard.nextCleanup = now.Add(5 * time.Minute)
-	}
-
-	if entry, ok := shard.entries[key]; ok {
+	if elem, ok := shard.entries[key]; ok {
+		entry := elem.Value.(*limiterEntry)
 		entry.lastAccess = now
+		shard.lru.MoveToFront(elem)
 		return entry.lim, true
 	}
 
-	// 容量满时先尝试清理已过期条目；仍满则淘汰最旧条目或拒绝，确保内存有界。
-	if len(shard.entries) >= rl.maxPerShard {
-		var oldestKey string
-		var oldestTime time.Time
-		for k, entry := range shard.entries {
-			if now.Sub(entry.lastAccess) > time.Minute {
-				delete(shard.entries, k)
-				continue
-			}
-			if oldestKey == "" || entry.lastAccess.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = entry.lastAccess
-			}
+	// O(1) 惰性清理队尾过期条目，达到容量上限时 O(1) 淘汰最久未访问条目，绝不持锁全表扫描。
+	for i := 0; i < 4; i++ {
+		back := shard.lru.Back()
+		if back == nil {
+			break
 		}
-		if len(shard.entries) >= rl.maxPerShard {
-			if oldestKey != "" {
-				delete(shard.entries, oldestKey)
-			} else {
-				return nil, false
-			}
+		oldest := back.Value.(*limiterEntry)
+		if now.Sub(oldest.lastAccess) <= rateLimitIdleTTL {
+			break
 		}
+		delete(shard.entries, oldest.key)
+		shard.lru.Remove(back)
+	}
+	for len(shard.entries) >= rl.maxPerShard {
+		back := shard.lru.Back()
+		if back == nil {
+			break
+		}
+		oldest := back.Value.(*limiterEntry)
+		delete(shard.entries, oldest.key)
+		shard.lru.Remove(back)
 	}
 
 	var l limiter
@@ -189,13 +204,12 @@ func (rl *rateLimiter) getLimiter(key string, now time.Time) (limiter, bool) {
 			lastRefill: now,
 		}
 	default:
-		initCap := min(rl.qps, maxInitialWindowCap)
 		l = &slidingWindowCounter{
-			requests: make([]time.Time, 0, initCap),
-			qps:      rl.qps,
+			qps: float64(rl.qps),
 		}
 	}
-	shard.entries[key] = &limiterEntry{lim: l, lastAccess: now}
+	elem := shard.lru.PushFront(&limiterEntry{key: key, lim: l, lastAccess: now})
+	shard.entries[key] = elem
 	return l, true
 }
 

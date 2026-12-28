@@ -263,6 +263,10 @@ func (c *responseLRUCache) isCacheableRequest(r *http.Request) bool {
 	if r.Method != http.MethodGet {
 		return false
 	}
+	// 任何已通过 Auth 中间件验证身份的请求（含 query API Key 或自定义认证器）一律绕过共享缓存，杜绝跨用户数据泄露。
+	if _, authed := VerifiedIdentity(r.Context()); authed {
+		return false
+	}
 	if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" || r.Header.Get("Upgrade") != "" {
 		return false
 	}
@@ -333,11 +337,7 @@ func effectiveCacheTTL(defaultTTL time.Duration, cacheControl string) time.Durat
 
 func writeCachedResponse(w http.ResponseWriter, item *cachedResponse, now time.Time) {
 	dst := w.Header()
-	for k, vals := range item.header {
-		cp := make([]string, len(vals))
-		copy(cp, vals)
-		dst[k] = cp
-	}
+	copyHeaderInto(dst, item.header)
 	age := int(now.Sub(item.storedAt).Seconds())
 	if age < 0 {
 		age = 0
@@ -405,6 +405,20 @@ func (r *cacheRecorder) WriteHeader(code int) {
 
 func copyHeaderInto(dst, src http.Header) {
 	for k, vals := range src {
+		if strings.EqualFold(k, "Vary") {
+			for _, v := range vals {
+				for _, token := range strings.Split(v, ",") {
+					if t := strings.TrimSpace(token); t != "" {
+						addVaryHeader(dst, t)
+					}
+				}
+			}
+			continue
+		}
+		// 保留外层网关 CORS 中间件已写入的 Access-Control-* 头，防止上游头或缓存头覆盖网关 CORS 策略。
+		if strings.HasPrefix(strings.ToLower(k), "access-control-") && len(dst.Values(k)) > 0 {
+			continue
+		}
 		cp := make([]string, len(vals))
 		copy(cp, vals)
 		dst[k] = cp

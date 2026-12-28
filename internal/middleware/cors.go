@@ -30,7 +30,7 @@ func NewCORS(cfg config.CORSConfig) Middleware {
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !wildcard {
+			if !wildcard && len(allowedSet) > 0 {
 				w.Header().Add("Vary", "Origin")
 			}
 

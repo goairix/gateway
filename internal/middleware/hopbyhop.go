@@ -24,6 +24,11 @@ func SanitizeHopByHop() Middleware {
 							keepUpgrade = true
 							continue
 						}
+						// 保留 X-Forwarded-For 供可信代理模式下的 ClientIPExtractor 读取；
+						// 外发反向代理（SetXForwarded / filterWebSocketHeaders / sanitizeMirrorHeaders）会负责重写发往上游的 X-Forwarded-*。
+						if strings.EqualFold(token, "x-forwarded-for") {
+							continue
+						}
 						r.Header.Del(token)
 					}
 				}

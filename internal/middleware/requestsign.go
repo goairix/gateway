@@ -103,7 +103,7 @@ func NewRequestSign(cfg config.RequestSignConfig) Middleware {
 			}
 
 			now := time.Now().Unix()
-			if abs(now-timestamp) > expire {
+			if timestamp < now-expire || timestamp > now+expire {
 				http.Error(w, "请求已过期", http.StatusForbidden)
 				return
 			}
@@ -147,11 +147,4 @@ func NewRequestSign(cfg config.RequestSignConfig) Middleware {
 			next.ServeHTTP(w, r)
 		})
 	}
-}
-
-func abs(n int64) int64 {
-	if n < 0 {
-		return -n
-	}
-	return n
 }

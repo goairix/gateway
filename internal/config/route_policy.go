@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"regexp"
@@ -189,6 +190,9 @@ func (cfg *Config) validateRoutePolicies() error {
 	if cfg.RequestSign.Enabled && strings.TrimSpace(cfg.RequestSign.Secret) == "" {
 		return fmt.Errorf("request_sign.secret: 启用请求签名时 secret 不能为空")
 	}
+	if sr := cfg.Telemetry.Sampler.Ratio; math.IsNaN(sr) || math.IsInf(sr, 0) || sr < 0 || sr > 1 {
+		return fmt.Errorf("telemetry.sampler.ratio: 采样比例必须在 [0, 1] 之间")
+	}
 	for i, route := range cfg.Routes {
 		if limit := route.Middleware.RateLimit; limit != nil && limit.Enabled {
 			if cfg.RateLimit.Storage == "redis" {
@@ -254,7 +258,7 @@ func (cfg *Config) validateRoutePolicies() error {
 			}
 		}
 		if m := route.Mirror; m != nil {
-			if m.Ratio < 0 || m.Ratio > 1 {
+			if math.IsNaN(m.Ratio) || math.IsInf(m.Ratio, 0) || m.Ratio < 0 || m.Ratio > 1 {
 				return fmt.Errorf("routes[%d].mirror.ratio: 采样比例必须在 [0, 1] 之间", i)
 			}
 			if m.Timeout < 0 || m.MaxConcurrent < 0 || m.MaxBodySize < 0 {

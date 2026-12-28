@@ -136,18 +136,11 @@ func TestRateLimitExpiresIdleKeys(t *testing.T) {
 
 	idleShard := &rl.shards[shardIndex("idle")]
 	idleShard.mu.Lock()
-	idleShard.entries["idle"].lastAccess = now.Add(-11 * time.Minute)
-	idleShard.nextCleanup = now
+	idleShard.entries["idle"].Value.(*limiterEntry).lastAccess = now.Add(-11 * time.Minute)
+	idleShard.lru.MoveToBack(idleShard.entries["idle"])
 	idleShard.mu.Unlock()
 
-	// Trigger cleanup on idle shard
-	rl.getLimiter("idle-trigger", now)
-	// Also force cleanup on the exact idle shard by re-checking
-	idleShard.mu.Lock()
-	idleShard.nextCleanup = now
-	idleShard.mu.Unlock()
-	// Find a key that lands on idleShard or directly invoke cleanup by accessing another key on same shard
-	// Here we simply call getLimiter("idle", now) AFTER verifying cleanup via a key hashing to same shard:
+	// Find a key that lands on idleShard to trigger O(1) tail expiry cleanup
 	sameShardKey := "active"
 	for i := 0; i < 1000; i++ {
 		cand := string(rune('a'+i%26)) + string(rune('0'+i/26))

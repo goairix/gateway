@@ -7,10 +7,14 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 )
 
-const defaultCheckTimeout = 5 * time.Second
+const (
+	defaultCheckTimeout   = 5 * time.Second
+	publicHealthCacheTTL  = time.Second
+)
 
 // Checker 健康检查器接口。
 type Checker interface {
@@ -26,15 +30,16 @@ type response struct {
 	Checks map[string]string `json:"checks"`
 }
 
-// Handler 返回完整健康检查 HTTP Handler（包含错误明细，适用于内网诊断与测试）。
-func Handler(checkers ...Checker) http.HandlerFunc {
-	return newCheckHandler(false, checkers...)
+// PublicHandler 返回对外暴露的健康检查 HTTP Handler。
+// 对外不泄露内部组件错误详情（仅返回 "down"），详细错误写入服务端日志；
+// 同时内置 1 秒结果缓存与单飞合并，防止公开 /health 端点被高频请求放大打爆注册中心 Ping。
+func PublicHandler(checkers ...Checker) http.HandlerFunc {
+	return newCheckHandler(true, publicHealthCacheTTL, checkers...)
 }
 
-// PublicHandler 返回对外暴露的健康检查 HTTP Handler。
-// 对外不泄露内部组件错误详情（仅返回 "down"），详细错误写入服务端日志。
-func PublicHandler(checkers ...Checker) http.HandlerFunc {
-	return newCheckHandler(true, checkers...)
+// Handler 返回完整健康检查 HTTP Handler（包含错误明细，适用于内网诊断与测试）。
+func Handler(checkers ...Checker) http.HandlerFunc {
+	return newCheckHandler(false, 0, checkers...)
 }
 
 // LiveHandler 返回进程存活探针（/livez），仅确认网关 HTTP 服务仍在响应，不依赖外部注册中心。
@@ -77,13 +82,25 @@ func ReadyHandler(isReady func() bool) http.HandlerFunc {
 	}
 }
 
-func newCheckHandler(sanitize bool, checkers ...Checker) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		ctx := r.Context()
+type healthResult struct {
+	healthy bool
+	body    []byte
+	expires time.Time
+}
+
+type healthFlight struct {
+	done   chan struct{}
+	result healthResult
+}
+
+func newCheckHandler(sanitize bool, cacheTTL time.Duration, checkers ...Checker) http.HandlerFunc {
+	var (
+		mu       sync.Mutex
+		cached   healthResult
+		inFlight *healthFlight
+	)
+
+	evaluate := func(ctx context.Context) healthResult {
 		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, defaultCheckTimeout)
@@ -92,7 +109,6 @@ func newCheckHandler(sanitize bool, checkers ...Checker) http.HandlerFunc {
 
 		checks := make(map[string]string, len(checkers))
 		allHealthy := true
-
 		for _, checker := range checkers {
 			if err := checker.Check(ctx); err != nil {
 				if sanitize {
@@ -113,16 +129,62 @@ func newCheckHandler(sanitize bool, checkers ...Checker) http.HandlerFunc {
 		} else {
 			resp.Status = "unhealthy"
 		}
+		body, _ := json.Marshal(resp)
+		body = append(body, '\n')
+		return healthResult{healthy: allHealthy, body: body}
+	}
+
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+
+		var res healthResult
+		if cacheTTL <= 0 || len(checkers) == 0 {
+			res = evaluate(r.Context())
+		} else {
+			now := time.Now()
+			mu.Lock()
+			if now.Before(cached.expires) && len(cached.body) > 0 {
+				res = cached
+				mu.Unlock()
+			} else if inFlight != nil {
+				f := inFlight
+				mu.Unlock()
+				select {
+				case <-f.done:
+					res = f.result
+				case <-r.Context().Done():
+					return
+				}
+			} else {
+				f := &healthFlight{done: make(chan struct{})}
+				inFlight = f
+				mu.Unlock()
+
+				computed := evaluate(context.WithoutCancel(r.Context()))
+				computed.expires = time.Now().Add(cacheTTL)
+
+				mu.Lock()
+				cached = computed
+				f.result = computed
+				inFlight = nil
+				close(f.done)
+				mu.Unlock()
+				res = computed
+			}
+		}
 
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		if !allHealthy {
+		if !res.healthy {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		} else {
 			w.WriteHeader(http.StatusOK)
 		}
 		if r.Method != http.MethodHead {
-			_ = json.NewEncoder(w).Encode(resp)
+			_, _ = w.Write(res.body)
 		}
 	}
 }

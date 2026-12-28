@@ -10,12 +10,19 @@ import (
 	"github.com/goairix/gateway/internal/config"
 )
 
-// Router 基于最长前缀、Host 与 HTTP Method 的路由器
-type Router struct {
-	routes []config.RouteConfig // 按前缀长度与匹配精确度降序排列
+type compiledRoute struct {
+	config          config.RouteConfig
+	hasHosts        bool
+	exactHosts      map[string]struct{}
+	wildcardSuffix  []string // 已预规范化的 ".example.com" 后缀列表
 }
 
-// New 创建路由器，优先按前缀长度降序，同前缀下再按 Host/Method 约束精确度降序排列
+// Router 基于最长前缀、Host 与 HTTP Method 的路由器
+type Router struct {
+	routes []compiledRoute // 按前缀长度与匹配精确度降序排列
+}
+
+// New 创建路由器，预编译规范化 Host 规则，按前缀长度与匹配精确度降序排列
 func New(routes []config.RouteConfig) *Router {
 	sorted := make([]config.RouteConfig, len(routes))
 	copy(sorted, routes)
@@ -25,7 +32,26 @@ func New(routes []config.RouteConfig) *Router {
 		}
 		return routeSpecificity(sorted[i]) > routeSpecificity(sorted[j])
 	})
-	return &Router{routes: sorted}
+	compiled := make([]compiledRoute, len(sorted))
+	for i, r := range sorted {
+		cr := compiledRoute{config: r, hasHosts: len(r.Hosts) > 0}
+		for _, raw := range r.Hosts {
+			p := normalizeHost(raw)
+			if p == "" {
+				continue
+			}
+			if strings.HasPrefix(p, "*.") {
+				cr.wildcardSuffix = append(cr.wildcardSuffix, p[1:])
+			} else {
+				if cr.exactHosts == nil {
+					cr.exactHosts = make(map[string]struct{})
+				}
+				cr.exactHosts[p] = struct{}{}
+			}
+		}
+		compiled[i] = cr
+	}
+	return &Router{routes: compiled}
 }
 
 func routeSpecificity(route config.RouteConfig) int {
@@ -53,7 +79,7 @@ func routeSpecificity(route config.RouteConfig) int {
 // Routes 遍历与 Match 使用同一快照的路由，供网关预建请求处理链。
 func (r *Router) Routes(yield func(*config.RouteConfig) bool) {
 	for i := range r.routes {
-		if !yield(&r.routes[i]) {
+		if !yield(&r.routes[i].config) {
 			return
 		}
 	}
@@ -87,8 +113,11 @@ func (r *Router) MatchScoped(req *http.Request, prefix string) (*config.RouteCon
 	var best *config.RouteConfig
 	bestPrefixLen := -1
 	bestScore := -1
+	var normReqHost string
+	hostNormalized := false
 	for i := range r.routes {
-		route := &r.routes[i]
+		cr := &r.routes[i]
+		route := &cr.config
 		// 路由已按前缀长度降序排列：一旦前缀比已命中的更短，可直接结束。
 		if best != nil && len(route.Prefix) < bestPrefixLen {
 			break
@@ -96,8 +125,19 @@ func (r *Router) MatchScoped(req *http.Request, prefix string) (*config.RouteCon
 		if !matchPrefixSegment(path, route.Prefix) {
 			continue
 		}
-		hostScore, ok := matchHostScore(req.Host, route.Hosts)
-		if !ok || !matchMethod(req.Method, route.Methods) {
+		hostScore := 0
+		if cr.hasHosts {
+			if !hostNormalized {
+				normReqHost = normalizeHost(req.Host)
+				hostNormalized = true
+			}
+			var ok bool
+			hostScore, ok = cr.matchHostScore(normReqHost)
+			if !ok {
+				continue
+			}
+		}
+		if !matchMethod(req.Method, route.Methods) {
 			continue
 		}
 		score := hostScore
@@ -133,36 +173,23 @@ func normalizeHost(raw string) string {
 }
 
 // matchHostScore 返回命中精确度：精确 Host = 4、通配符 Host = 2、未限定 Host = 0。
-func matchHostScore(reqHost string, patterns []string) (int, bool) {
-	if len(patterns) == 0 {
+func (cr *compiledRoute) matchHostScore(host string) (int, bool) {
+	if !cr.hasHosts {
 		return 0, true
 	}
-	host := normalizeHost(reqHost)
 	if host == "" {
 		return 0, false
 	}
-	wildcardMatched := false
-	for _, raw := range patterns {
-		p := normalizeHost(raw)
-		if p == "" {
-			continue
-		}
-		if strings.HasPrefix(p, "*.") {
-			suffix := p[1:] // ".example.com"
-			if len(host) > len(suffix) && strings.HasSuffix(host, suffix) {
-				sub := host[:len(host)-len(suffix)]
-				if sub != "" && !strings.HasPrefix(sub, ".") && !strings.HasSuffix(sub, ".") && !strings.Contains(sub, "..") {
-					wildcardMatched = true
-				}
-			}
-			continue
-		}
-		if host == p {
-			return 4, true
-		}
+	if _, exact := cr.exactHosts[host]; exact {
+		return 4, true
 	}
-	if wildcardMatched {
-		return 2, true
+	for _, suffix := range cr.wildcardSuffix {
+		if len(host) > len(suffix) && strings.HasSuffix(host, suffix) {
+			sub := host[:len(host)-len(suffix)]
+			if sub != "" && !strings.HasPrefix(sub, ".") && !strings.HasSuffix(sub, ".") && !strings.Contains(sub, "..") {
+				return 2, true
+			}
+		}
 	}
 	return 0, false
 }
