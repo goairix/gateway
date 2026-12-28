@@ -3,6 +3,7 @@ package middleware
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/textproto"
 
@@ -39,7 +40,8 @@ func VerifiedClaim(ctx context.Context, name string) (string, bool) {
 func NewAuth(scheme config.AuthSchemeConfig, authCfg config.RouteAuthConfig, routePrefix string) Middleware {
 	authenticator, err := auth.Build(scheme)
 	if err != nil {
-		return failClosedAuth(err.Error())
+		slog.Error("构建认证器失败", "type", scheme.Type, "error", err)
+		return failClosedAuth("认证服务配置错误")
 	}
 	return NewAuthWithAuthenticator(authenticator, authCfg, routePrefix)
 }

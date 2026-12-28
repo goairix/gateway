@@ -17,29 +17,45 @@ import (
 	"golang.org/x/net/http/httpguts"
 )
 
+type authValidatorEntry struct {
+	validate       func(AuthSchemeConfig) bool
+	supportsClaims bool
+}
+
 var (
 	authValidatorMu sync.RWMutex
-	authValidators  = make(map[string]func(AuthSchemeConfig) bool)
+	authValidators  = make(map[string]authValidatorEntry)
 )
 
 // RegisterAuthValidator 注册自定义认证方案类型的配置校验函数（由 internal/auth.Register 自动调用）。
-func RegisterAuthValidator(schemeType string, validate func(AuthSchemeConfig) bool) {
+func RegisterAuthValidator(schemeType string, validate func(AuthSchemeConfig) bool, supportsClaims ...bool) {
 	key := strings.ToLower(strings.TrimSpace(schemeType))
 	if key == "" || validate == nil {
 		return
 	}
+	claims := true
+	if len(supportsClaims) > 0 {
+		claims = supportsClaims[0]
+	}
 	authValidatorMu.Lock()
-	authValidators[key] = validate
+	authValidators[key] = authValidatorEntry{validate: validate, supportsClaims: claims}
 	authValidatorMu.Unlock()
 }
 
-// IsRegisteredAuthType 判断某个自定义认证类型是否已通过驱动注册。
-func IsRegisteredAuthType(schemeType string) bool {
+// SupportsAuthClaims 判断指定认证类型是否产生可信 Claims（供 key_by=claim 限流校验）。
+func SupportsAuthClaims(schemeType string) bool {
 	key := strings.ToLower(strings.TrimSpace(schemeType))
-	authValidatorMu.RLock()
-	_, ok := authValidators[key]
-	authValidatorMu.RUnlock()
-	return ok
+	switch key {
+	case "jwt", "oauth2":
+		return true
+	case "api_key":
+		return false
+	default:
+		authValidatorMu.RLock()
+		entry, ok := authValidators[key]
+		authValidatorMu.RUnlock()
+		return ok && entry.supportsClaims
+	}
 }
 
 // RequiresScheme reports whether the route or any subpath uses an authentication handler.
@@ -73,7 +89,7 @@ func isValidPublicKeyPEM(raw string) bool {
 
 // Usable reports whether this scheme can be evaluated by the gateway's authentication middleware.
 func (s AuthSchemeConfig) Usable() bool {
-	switch s.Type {
+	switch strings.ToLower(strings.TrimSpace(s.Type)) {
 	case "jwt":
 		j := s.JWT
 		if j == nil || (j.Header != "" && !httpguts.ValidHeaderFieldName(j.Header)) || len(j.Algorithms) == 0 {
@@ -138,10 +154,10 @@ func (s AuthSchemeConfig) Usable() bool {
 	default:
 		key := strings.ToLower(strings.TrimSpace(s.Type))
 		authValidatorMu.RLock()
-		validate := authValidators[key]
+		entry, ok := authValidators[key]
 		authValidatorMu.RUnlock()
-		if validate != nil {
-			return validate(s)
+		if ok && entry.validate != nil {
+			return entry.validate(s)
 		}
 		return false
 	}
@@ -193,10 +209,10 @@ func (cfg *Config) validateRoutePolicies() error {
 					return fmt.Errorf("routes[%d].middleware.rate_limit.key_name: key_by=claim 时必须指定 key_name", i)
 				}
 				if route.Middleware.Auth == nil || !route.Middleware.Auth.RequiresScheme() {
-					return fmt.Errorf("routes[%d].middleware.rate_limit: key_by=claim 要求路由启用 JWT 或 OAuth2 认证", i)
+					return fmt.Errorf("routes[%d].middleware.rate_limit: key_by=claim 需要路由启用支持 Claims 的认证方案", i)
 				}
 				scheme, ok := cfg.AuthSchemes[route.Middleware.Auth.Scheme]
-				if !ok || (scheme.Type != "jwt" && scheme.Type != "oauth2" && !IsRegisteredAuthType(scheme.Type)) {
+				if !ok || !SupportsAuthClaims(scheme.Type) {
 					return fmt.Errorf("routes[%d].middleware.rate_limit: key_by=claim 需要路由配置支持 Claims 的认证方案", i)
 				}
 			default:

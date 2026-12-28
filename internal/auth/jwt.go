@@ -17,6 +17,7 @@ func init() {
 type jwtDriver struct{}
 
 func (jwtDriver) Validate(scheme config.AuthSchemeConfig) error {
+	scheme.Type = "jwt"
 	if !scheme.Usable() {
 		return errors.New("JWT 认证配置不完整或无效")
 	}

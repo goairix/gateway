@@ -21,6 +21,7 @@ func init() {
 type oauth2Driver struct{}
 
 func (oauth2Driver) Validate(scheme config.AuthSchemeConfig) error {
+	scheme.Type = "oauth2"
 	if !scheme.Usable() {
 		return errors.New("OAuth2 认证配置不完整")
 	}

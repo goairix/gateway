@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/textproto"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -90,6 +91,11 @@ var (
 	drivers    = make(map[string]Driver)
 )
 
+// ClaimsSupportDriver 是可选扩展接口，允许驱动显式声明是否产生可信 Claims（默认 true）。
+type ClaimsSupportDriver interface {
+	SupportsClaims() bool
+}
+
 // Register 按 schemeType 注册认证驱动，并自动向配置层同步校验器。
 // 一般在各认证驱动文件的 init() 中调用。
 func Register(schemeType string, driver Driver) {
@@ -104,9 +110,13 @@ func Register(schemeType string, driver Driver) {
 	drivers[key] = driver
 	registryMu.Unlock()
 
+	supportsClaims := true
+	if csd, ok := driver.(ClaimsSupportDriver); ok {
+		supportsClaims = csd.SupportsClaims()
+	}
 	config.RegisterAuthValidator(key, func(scheme config.AuthSchemeConfig) bool {
 		return driver.Validate(scheme) == nil
-	})
+	}, supportsClaims)
 }
 
 // Build 根据配置查找已注册驱动并构建 Authenticator 实例。
@@ -168,9 +178,9 @@ func DecodeOptions(scheme config.AuthSchemeConfig, dst any) error {
 		return nil
 	}
 	raw := any(scheme.Options)
-	if sub, ok := scheme.Options[strings.ToLower(strings.TrimSpace(scheme.Type))]; ok && sub != nil {
+	if sub, ok := scheme.Options[strings.ToLower(strings.TrimSpace(scheme.Type))]; ok && isMapValue(sub) {
 		raw = sub
-	} else if sub, ok := scheme.Options[scheme.Type]; ok && sub != nil {
+	} else if sub, ok := scheme.Options[scheme.Type]; ok && isMapValue(sub) {
 		raw = sub
 	}
 	decoder, err := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
@@ -185,6 +195,13 @@ func DecodeOptions(scheme config.AuthSchemeConfig, dst any) error {
 		return err
 	}
 	return decoder.Decode(raw)
+}
+
+func isMapValue(v any) bool {
+	if v == nil {
+		return false
+	}
+	return reflect.TypeOf(v).Kind() == reflect.Map
 }
 
 // FormatClaimValue 将任意 JSON/JWT claim 安全格式化为合法 HTTP 请求头值。

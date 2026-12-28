@@ -29,6 +29,7 @@ type Server struct {
 	httpServer *http.Server
 	discovery  discovery.Discovery
 	handler    atomic.Pointer[servingState]
+	stateMu    sync.RWMutex // 保护 servingState 引用计数获取与热更新切换不竞态
 	reloadMu   sync.Mutex
 	healthPath string
 	dispatcher *proxy.Dispatcher
@@ -76,7 +77,13 @@ func New(cfg *config.Config, disc discovery.Discovery) *Server {
 	s.httpServer = &http.Server{
 		Addr: cfg.Server.Listen,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			s.handler.Load().handler.ServeHTTP(w, r)
+			state := s.acquireState()
+			if state == nil {
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			defer state.release()
+			state.handler.ServeHTTP(w, r)
 		}),
 		BaseContext:       func(net.Listener) context.Context { return s.baseCtx },
 		ReadHeaderTimeout: readHeaderTimeout,
@@ -135,13 +142,24 @@ func (s *Server) buildHandler(cfg *config.Config, traffic *trafficHistory) (http
 	s.dispatcher.ResetTLSTransports()
 	ipExtractor := middleware.NewClientIPExtractor(cfg.Server.TrustedProxies)
 
-	// 按认证方案维度预构建 Authenticator（多条路由共享同一认证器、JWKS 缓存与连接池）。
-	authenticators := make(map[string]auth.Authenticator, len(cfg.AuthSchemes))
+	// 仅预构建被路由实际引用的认证方案（避免为未使用方案建连或泄露协程；多路由共享同一认证器与连接池）。
+	referencedSchemes := make(map[string]struct{}, len(cfg.Routes))
+	for _, route := range cfg.Routes {
+		if route.Middleware.Auth != nil && route.Middleware.Auth.Scheme != "" && route.Middleware.Auth.RequiresScheme() {
+			referencedSchemes[route.Middleware.Auth.Scheme] = struct{}{}
+		}
+	}
+	authenticators := make(map[string]auth.Authenticator, len(referencedSchemes))
 	authErrors := make(map[string]error)
 	var authClosers []auth.Closer
-	for name, scheme := range cfg.AuthSchemes {
+	for name := range referencedSchemes {
+		scheme, ok := cfg.AuthSchemes[name]
+		if !ok {
+			continue
+		}
 		a, err := auth.Build(scheme)
 		if err != nil {
+			slog.Error("构建认证器失败", "scheme", name, "type", scheme.Type, "error", err)
 			authErrors[name] = err
 			continue
 		}
@@ -266,9 +284,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		for _, m := range state.mirrorers {
 			m.WaitContext(ctx)
 		}
-		for _, c := range state.authClosers {
-			_ = c.Close()
-		}
+		state.closeAuth()
 	}
 	return errors.Join(httpErr, wsErr)
 }
@@ -467,7 +483,7 @@ func buildPostRouteMiddleware(cfg *config.Config, route *config.RouteConfig, ipE
 		}
 	}
 
-	// 认证（若路由要求认证但方案缺失或初始化失败，fail-closed 返回 500 而非静默跳过）
+	// 认证（若路由要求认证但方案缺失或初始化失败，fail-closed 返回脱敏 500 而非泄露内部错误详情）
 	var routeAuthenticator auth.Authenticator
 	if route.Middleware.Auth != nil {
 		if a, ok := authenticators[route.Middleware.Auth.Scheme]; ok {
@@ -475,8 +491,8 @@ func buildPostRouteMiddleware(cfg *config.Config, route *config.RouteConfig, ipE
 			mws = append(mws, middleware.NewAuthWithAuthenticator(a, *route.Middleware.Auth, route.Prefix))
 		} else if route.Middleware.Auth.RequiresScheme() {
 			msg := "认证方案配置缺失"
-			if err := authErrors[route.Middleware.Auth.Scheme]; err != nil {
-				msg = err.Error()
+			if authErrors[route.Middleware.Auth.Scheme] != nil {
+				msg = "认证服务配置错误"
 			}
 			mws = append(mws, func(http.Handler) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

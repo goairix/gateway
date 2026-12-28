@@ -20,6 +20,8 @@ import (
 
 	shared "github.com/goairix/config"
 	etcdsource "github.com/goairix/config/source/etcd"
+	// 确保管理端与测试直接导入 internal/admin 时，所有内置与自定义认证驱动校验器均已注册。
+	_ "github.com/goairix/gateway/internal/auth"
 	"github.com/goairix/gateway/internal/config"
 	"github.com/spf13/viper"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -233,7 +235,7 @@ func loadDocument(local, remote []byte, revision int64) (document, error) {
 		if scheme.Usable() {
 			d.AuthSchemes = append(d.AuthSchemes, name)
 			detail := AuthSchemeSummary{Name: name, Type: scheme.Type}
-			switch scheme.Type {
+			switch strings.ToLower(strings.TrimSpace(scheme.Type)) {
 			case "jwt":
 				if scheme.JWT != nil {
 					detail.Header = scheme.JWT.Header

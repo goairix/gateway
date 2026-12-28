@@ -3,6 +3,7 @@ module github.com/goairix/gateway
 go 1.26.11
 
 require (
+	github.com/go-viper/mapstructure/v2 v2.5.0
 	github.com/goairix/config v0.2.0
 	github.com/goairix/config/source/etcd v0.2.0
 	github.com/goairix/observability v0.1.2
@@ -86,7 +87,6 @@ require (
 	github.com/go-openapi/swag/stringutils v0.28.0 // indirect
 	github.com/go-openapi/swag/typeutils v0.28.0 // indirect
 	github.com/go-openapi/swag/yamlutils v0.28.0 // indirect
-	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
 	github.com/golang/mock v1.6.0 // indirect
 	github.com/golang/protobuf v1.5.4 // indirect
 	github.com/google/gnostic-models v0.7.0 // indirect

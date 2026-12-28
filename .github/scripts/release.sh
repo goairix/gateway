@@ -32,8 +32,8 @@ cmd_resolve() {
   resolve_module
   local notes_file="${RUNNER_TEMP:-/tmp}/release-notes.md"
   local prev_tag
-  # 按版本号降序找到紧邻 TAG 之前的上一个版本；若 TAG 本身是最早版本则 prev_tag 为空（不回退取最新 tag）。
-  prev_tag="$(git tag --list "${TAG_PREFIX}*" --sort=-v:refname | awk -v cur="$TAG" 'found { print; exit } $0 == cur { found = 1 }' || true)"
+  # 按 SemVer 降序（prerelease 排在对应正式版之前）找到紧邻 TAG 之前的上一个版本；若 TAG 本身是最早版本则 prev_tag 为空。
+  prev_tag="$(git -c versionsort.suffix=- tag --list "${TAG_PREFIX}*" --sort=-v:refname | awk -v cur="$TAG" 'found { print; exit } $0 == cur { found = 1 }' || true)"
 
   local pathspecs=()
   if [[ "$MODULE_DIR" == "sdk" ]]; then

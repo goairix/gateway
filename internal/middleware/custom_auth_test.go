@@ -176,3 +176,60 @@ routes:
 		t.Fatalf("optional subpath code=%d got=%q", recOpt.Code, recOpt.Header().Get("X-Got-User"))
 	}
 }
+
+func TestAuthReviewRegressions(t *testing.T) {
+	// 1. Uppercase / padded built-in types must NOT cause infinite recursion in Usable() / auth.Validate()
+	upperJWT := config.AuthSchemeConfig{
+		Type: " JWT ",
+		JWT:  &config.JWTConfig{Secret: "s", Algorithms: []string{"HS256"}},
+	}
+	if !upperJWT.Usable() {
+		t.Fatal("expected normalized ' JWT ' scheme to be usable")
+	}
+	if err := auth.Validate(upperJWT); err != nil {
+		t.Fatalf("auth.Validate(' JWT ') unexpected error: %v", err)
+	}
+
+	// 2. api_key must be rejected for key_by=claim even when internal/auth is registered
+	t.Setenv("CONFIG_CENTER_TYPE", "static")
+	apiKeyClaimYAML := `auth_schemes:
+  partner:
+    type: api_key
+    api_key:
+      header: X-API-Key
+      keys: ["k1"]
+routes:
+  - name: r1
+    prefix: /api/r1
+    service: svc
+    middleware:
+      auth:
+        scheme: partner
+        mode: required
+      rate_limit:
+        enabled: true
+        qps: 10
+        key_by: claim
+        key_name: uid
+`
+	cfgPath := filepath.Join(t.TempDir(), "gateway.yaml")
+	if err := os.WriteFile(cfgPath, []byte(apiKeyClaimYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := config.Load(cfgPath); err == nil {
+		res.Close()
+		t.Fatal("expected api_key + key_by=claim to be rejected")
+	}
+
+	// 3. Flat scalar option matching scheme.Type must decode cleanly instead of unwrapping scalar
+	var cookieCfg struct {
+		Cookie string `mapstructure:"cookie"`
+	}
+	err := auth.DecodeOptions(config.AuthSchemeConfig{
+		Type:    "cookie",
+		Options: map[string]any{"cookie": "session_id"},
+	}, &cookieCfg)
+	if err != nil || cookieCfg.Cookie != "session_id" {
+		t.Fatalf("flat scalar DecodeOptions failed: cfg=%+v err=%v", cookieCfg, err)
+	}
+}

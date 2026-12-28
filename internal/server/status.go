@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"runtime"
 	"runtime/metrics"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/goairix/gateway/internal/auth"
@@ -38,6 +40,39 @@ type servingState struct {
 	mirrorers   []*proxy.Mirrorer
 	authClosers []auth.Closer
 	status      RouteStatus
+
+	refs      atomic.Int64 // 初始值为 1（由 s.handler 持有）；每个在途请求 +1，退出 -1，归零后关闭 authClosers
+	closeOnce sync.Once
+}
+
+func (st *servingState) closeAuth() {
+	if st == nil {
+		return
+	}
+	st.closeOnce.Do(func() {
+		for _, c := range st.authClosers {
+			_ = c.Close()
+		}
+	})
+}
+
+func (st *servingState) release() {
+	if st == nil {
+		return
+	}
+	if st.refs.Add(-1) == 0 {
+		st.closeAuth()
+	}
+}
+
+func (s *Server) acquireState() *servingState {
+	s.stateMu.RLock()
+	st := s.handler.Load()
+	if st != nil {
+		st.refs.Add(1)
+	}
+	s.stateMu.RUnlock()
+	return st
 }
 
 func (s *Server) activate(cfg *config.Config) {
@@ -65,11 +100,15 @@ func (s *Server) activate(cfg *config.Config) {
 		Routes:          config.SummarizeRoutes(cfg.Routes),
 		AppliedAt:       time.Now().UTC(),
 	}
-	prev := s.handler.Swap(&servingState{handler: handler, mirrorers: mirrorers, authClosers: authClosers, status: status, traffic: traffic})
+	next := &servingState{handler: handler, mirrorers: mirrorers, authClosers: authClosers, status: status, traffic: traffic}
+	next.refs.Store(1)
+
+	s.stateMu.Lock()
+	prev := s.handler.Swap(next)
+	s.stateMu.Unlock()
 	if prev != nil {
-		for _, c := range prev.authClosers {
-			_ = c.Close()
-		}
+		// 仅释放 s.handler 自身持有的引用；若有在途请求仍在使用旧状态，将在最后一条在途请求结束后自动关闭 authClosers。
+		prev.release()
 	}
 }
 

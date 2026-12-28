@@ -14,7 +14,10 @@ func init() {
 
 type apiKeyDriver struct{}
 
+func (apiKeyDriver) SupportsClaims() bool { return false }
+
 func (apiKeyDriver) Validate(scheme config.AuthSchemeConfig) error {
+	scheme.Type = "api_key"
 	if !scheme.Usable() {
 		return errors.New("API Key 认证配置不完整")
 	}
