@@ -7,8 +7,8 @@ require (
 	github.com/goairix/config v0.2.0
 	github.com/goairix/config/source/etcd v0.2.0
 	github.com/goairix/observability v0.1.2
-	github.com/goairix/registry v0.1.0
-	github.com/goairix/registry/backend/etcd v0.1.0
+	github.com/goairix/registry v1.0.0
+	github.com/goairix/registry/backend/etcd v1.0.0
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/hashicorp/consul/api v1.35.1
@@ -87,6 +87,9 @@ require (
 	github.com/go-openapi/swag/stringutils v0.28.0 // indirect
 	github.com/go-openapi/swag/typeutils v0.28.0 // indirect
 	github.com/go-openapi/swag/yamlutils v0.28.0 // indirect
+	github.com/goairix/registry/backend/consul v1.0.0
+	github.com/goairix/registry/backend/k8s v1.0.0
+	github.com/goairix/registry/backend/nacos v1.0.0
 	github.com/golang/mock v1.6.0 // indirect
 	github.com/golang/protobuf v1.5.4 // indirect
 	github.com/google/gnostic-models v0.7.0 // indirect

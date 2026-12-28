@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/goairix/gateway/sdk"
 	"github.com/nacos-group/nacos-sdk-go/v2/clients/naming_client"
@@ -147,11 +148,28 @@ func TestNacosSDK_RegisterSetStatusSubscribeAndClose(t *testing.T) {
 		t.Fatalf("unexpected updated nacos instance: %+v", cur)
 	}
 	cb(cur, nil)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(set.All()) == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 	if len(set.All()) != 0 {
 		t.Fatalf("draining instance still in InstanceSet: %+v", set.All())
 	}
 
 	release()
+	unsubDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(unsubDeadline) {
+		client.mu.Lock()
+		n := len(client.callbacks)
+		client.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 	client.mu.Lock()
 	subsAfterRelease := len(client.callbacks)
 	client.mu.Unlock()
@@ -166,7 +184,7 @@ func TestNacosSDK_RegisterSetStatusSubscribeAndClose(t *testing.T) {
 	closed := client.closed
 	remaining := len(client.instances["order-svc"])
 	client.mu.Unlock()
-	if !closed || remaining != 0 {
-		t.Fatalf("expected closed client & deregistered instance, closed=%v remaining=%d", closed, remaining)
+	if closed || remaining != 0 {
+		t.Fatalf("expected external client preserved & instance deregistered, closed=%v remaining=%d", closed, remaining)
 	}
 }

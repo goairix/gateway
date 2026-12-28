@@ -94,7 +94,14 @@ func TestNacosDiscovery_SyncSubscribeAndStop(t *testing.T) {
 		{InstanceId: "o2", Ip: "10.0.1.2", Port: 8080, Weight: 2, Healthy: true, Enable: true},
 	}, nil)
 
-	instances, err = d.GetInstances("order-svc")
+	pushDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(pushDeadline) {
+		instances, err = d.GetInstances("order-svc")
+		if err == nil && len(instances) == 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 	if err != nil || len(instances) != 2 {
 		t.Fatalf("expected 2 instances after push, got %+v err=%v", instances, err)
 	}
@@ -128,8 +135,8 @@ func TestNacosDiscovery_SyncSubscribeAndStop(t *testing.T) {
 	closed := client.closed
 	subs := len(client.callbacks)
 	client.mu.Unlock()
-	if !closed || subs != 0 {
-		t.Fatalf("expected client closed and unsubscribed, closed=%v subs=%d", closed, subs)
+	if closed || subs != 0 {
+		t.Fatalf("expected external client preserved and unsubscribed, closed=%v subs=%d", closed, subs)
 	}
 }
 

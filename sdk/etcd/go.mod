@@ -4,8 +4,8 @@ go 1.26.11
 
 require (
 	github.com/goairix/gateway/sdk v0.4.0
-	github.com/goairix/registry v0.1.0
-	github.com/goairix/registry/backend/etcd v0.1.0
+	github.com/goairix/registry v1.0.0
+	github.com/goairix/registry/backend/etcd v1.0.0
 	github.com/google/uuid v1.6.0
 	go.etcd.io/etcd/client/v3 v3.7.5
 )

@@ -31,23 +31,21 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Prepare workspace for local sdk submodule testing
+      - name: Point sdk submodule to local sdk core for CI
         if: ${{ startsWith(matrix.module, 'sdk/') }}
-        working-directory: sdk
+        working-directory: ${{ matrix.module }}
         env:
+          GOWORK: 'off'
           GOTOOLCHAIN: local
         run: |
-          submod="${{ matrix.module }}"
-          go work init . "./${submod#sdk/}"
+          go mod edit -replace=github.com/goairix/gateway/sdk=..
 
       - name: Vet, build, and test (${{ matrix.module }})
         working-directory: ${{ matrix.module }}
         env:
+          GOWORK: 'off'
           GOTOOLCHAIN: local
         run: |
-          if [[ "${{ matrix.module }}" == "." || "${{ matrix.module }}" == "sdk" ]]; then
-            export GOWORK=off
-          fi
           go vet ./...
           go build ./...
           go test -race -count=1 -timeout=10m ./...

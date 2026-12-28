@@ -4,24 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
-	"maps"
-	"math"
-	"math/rand/v2"
 	"net"
-	"os"
-	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/goairix/gateway/internal/discovery"
-	"github.com/nacos-group/nacos-sdk-go/v2/clients"
+	"github.com/goairix/registry"
+	registrynacos "github.com/goairix/registry/backend/nacos"
 	"github.com/nacos-group/nacos-sdk-go/v2/clients/naming_client"
-	"github.com/nacos-group/nacos-sdk-go/v2/common/constant"
-	"github.com/nacos-group/nacos-sdk-go/v2/model"
-	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 )
 
 func init() {
@@ -37,24 +28,15 @@ func init() {
 // Config 描述 Nacos 服务发现配置（兼容 Nacos v2 / v3 gRPC 协议）。
 type Config = discovery.NacosConfig
 
-// Discovery 基于 Nacos NamingClient 的服务发现实现（实时 Subscribe 推送 + 服务列表自动刷新）。
+// Discovery 基于 github.com/goairix/registry/backend/nacos 的 HTTP 服务发现适配器。
 type Discovery struct {
-	client          naming_client.INamingClient
-	groupName       string
-	clusters        []string
-	staticServices  []string
-	refreshInterval time.Duration
-	ownedTempDir    string
+	backend *registrynacos.Backend
+	scope   registry.Scope
+	sub     registry.Subscription
+	done    chan struct{}
+	stopMu  sync.Once
 
 	cache *discovery.Cache
-
-	subMu      sync.Mutex
-	subscribed map[string]*vo.SubscribeParam
-
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
-	stopMu sync.Once
 }
 
 // New 创建 Nacos 服务发现实例并完成首次同步与订阅。
@@ -62,360 +44,161 @@ func New(cfg *Config) (*Discovery, error) {
 	if cfg == nil || len(cfg.Addresses) == 0 {
 		return nil, errors.New("nacos addresses 不能为空")
 	}
-	serverConfigs, err := parseServerConfigs(cfg.Addresses)
+	b, err := registrynacos.New(toRegistryConfig(cfg))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("初始化 nacos 后端失败: %w", err)
 	}
+	return startDiscovery(b, cfg)
+}
+
+func newWithClient(client naming_client.INamingClient, cfg *Config) (*Discovery, error) {
+	if cfg == nil {
+		cfg = &Config{}
+	}
+	b, err := registrynacos.NewWithClient(client, toRegistryConfig(cfg))
+	if err != nil {
+		return nil, fmt.Errorf("初始化 nacos 后端失败: %w", err)
+	}
+	return startDiscovery(b, cfg)
+}
+
+func toRegistryConfig(cfg *Config) registrynacos.Config {
+	return registrynacos.Config{
+		Addresses:       cfg.Addresses,
+		NamespaceID:     cfg.NamespaceID,
+		GroupName:       cfg.GroupName,
+		Clusters:        cfg.Clusters,
+		Services:        cfg.Services,
+		Username:        cfg.Username,
+		Password:        cfg.Password,
+		AccessKey:       cfg.AccessKey,
+		SecretKey:       cfg.SecretKey,
+		Timeout:         cfg.Timeout,
+		RefreshInterval: cfg.RefreshInterval,
+		LogLevel:        cfg.LogLevel,
+		LogDir:          cfg.LogDir,
+		CacheDir:        cfg.CacheDir,
+	}
+}
+
+func startDiscovery(b *registrynacos.Backend, cfg *Config) (*Discovery, error) {
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	logLevel := strings.TrimSpace(cfg.LogLevel)
-	if logLevel == "" {
-		logLevel = "warn"
-	}
-	var ownedTempDir string
-	logDir := cfg.LogDir
-	cacheDir := cfg.CacheDir
-	if logDir == "" || cacheDir == "" {
-		tmp, err := os.MkdirTemp("", "gateway-nacos-*")
-		if err != nil {
-			return nil, fmt.Errorf("创建 nacos 私有临时目录失败: %w", err)
-		}
-		ownedTempDir = tmp
-		if logDir == "" {
-			logDir = filepath.Join(tmp, "log")
-		}
-		if cacheDir == "" {
-			cacheDir = filepath.Join(tmp, "cache")
-		}
-	}
-
-	clientCfg := constant.NewClientConfig(
-		constant.WithNamespaceId(cfg.NamespaceID),
-		constant.WithTimeoutMs(uint64(timeout.Milliseconds())),
-		constant.WithNotLoadCacheAtStart(true),
-		constant.WithUsername(cfg.Username),
-		constant.WithPassword(cfg.Password),
-		constant.WithAccessKey(cfg.AccessKey),
-		constant.WithSecretKey(cfg.SecretKey),
-		constant.WithLogLevel(logLevel),
-		constant.WithLogDir(logDir),
-		constant.WithCacheDir(cacheDir),
-	)
-
-	client, err := clients.NewNamingClient(vo.NacosClientParam{
-		ClientConfig:  clientCfg,
-		ServerConfigs: serverConfigs,
-	})
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	scope := registry.Scope{Namespace: cfg.GroupName, Protocol: registry.HTTP}
+	sub, err := b.Subscribe(ctx, scope)
 	if err != nil {
-		if ownedTempDir != "" {
-			_ = os.RemoveAll(ownedTempDir)
-		}
-		return nil, fmt.Errorf("初始化 nacos 客户端失败: %w", err)
-	}
-	d, err := newWithClient(client, cfg)
-	if err != nil {
-		if ownedTempDir != "" {
-			_ = os.RemoveAll(ownedTempDir)
-		}
-		return nil, err
-	}
-	d.ownedTempDir = ownedTempDir
-	return d, nil
-}
-
-func newWithClient(client naming_client.INamingClient, cfg *Config) (*Discovery, error) {
-	groupName := strings.TrimSpace(cfg.GroupName)
-	if groupName == "" {
-		groupName = constant.DEFAULT_GROUP
-	}
-	refreshInterval := cfg.RefreshInterval
-	if refreshInterval <= 0 {
-		refreshInterval = 10 * time.Second
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	d := &Discovery{
-		client:          client,
-		groupName:       groupName,
-		clusters:        append([]string(nil), cfg.Clusters...),
-		staticServices:  append([]string(nil), cfg.Services...),
-		refreshInterval: refreshInterval,
-		cache:           discovery.NewCache("nacos"),
-		subscribed:      make(map[string]*vo.SubscribeParam),
-		ctx:             ctx,
-		cancel:          cancel,
-		done:            make(chan struct{}),
-	}
-
-	if err := d.syncServices(); err != nil {
-		cancel()
-		close(d.done)
-		client.CloseClient()
+		_ = b.Close()
 		return nil, fmt.Errorf("首次同步 nacos 服务失败: %w", err)
 	}
-
-	go d.refreshLoop()
+	d := &Discovery{
+		backend: b,
+		scope:   scope,
+		sub:     sub,
+		done:    make(chan struct{}),
+		cache:   discovery.NewCache("nacos"),
+	}
+	d.apply(sub.Initial())
+	go func() {
+		defer close(d.done)
+		for s := range sub.Updates() {
+			d.apply(s)
+		}
+	}()
 	return d, nil
 }
 
-func parseServerConfigs(addresses []string) ([]constant.ServerConfig, error) {
-	configs := make([]constant.ServerConfig, 0, len(addresses))
-	for _, raw := range addresses {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
+func (d *Discovery) ensureCache() *discovery.Cache {
+	if d.cache == nil {
+		d.cache = discovery.NewCache("nacos")
+	}
+	return d.cache
+}
+
+func (d *Discovery) apply(snapshot registry.Snapshot) {
+	cache := d.ensureCache()
+	if snapshot.Err != nil && snapshot.Instances == nil {
+		cache.SetAvailable(false)
+		return
+	}
+	grouped := make(map[string][]discovery.ServiceInstance)
+	for _, v := range snapshot.Instances {
+		host, raw, err := net.SplitHostPort(v.Address)
+		if err != nil {
 			continue
 		}
-		scheme := "http"
-		if strings.HasPrefix(raw, "https://") {
-			scheme = "https"
-			raw = strings.TrimPrefix(raw, "https://")
-		} else if strings.HasPrefix(raw, "http://") {
-			raw = strings.TrimPrefix(raw, "http://")
+		if v.HTTPHost != "" {
+			host = v.HTTPHost
 		}
-		host, portStr, err := net.SplitHostPort(raw)
+		port, err := strconv.Atoi(raw)
 		if err != nil {
-			return nil, fmt.Errorf("无效的 nacos 地址 %q: %w", raw, err)
-		}
-		port, err := strconv.ParseUint(portStr, 10, 64)
-		if err != nil || port == 0 || port > 65535 {
-			return nil, fmt.Errorf("无效的 nacos 端口 %q", raw)
-		}
-		configs = append(configs, *constant.NewServerConfig(host, port, constant.WithScheme(scheme)))
-	}
-	if len(configs) == 0 {
-		return nil, errors.New("nacos addresses 不能为空")
-	}
-	return configs, nil
-}
-
-func (d *Discovery) refreshLoop() {
-	defer close(d.done)
-	backoff := time.Second
-	const maxBackoff = 30 * time.Second
-
-	for {
-		if !sleepContext(d.ctx, d.refreshInterval) {
-			return
-		}
-		if err := d.syncServices(); err != nil {
-			if d.ctx.Err() != nil {
-				return
-			}
-			d.cache.SetAvailable(false)
-			slog.Warn("nacos 服务目录刷新失败，保留本地缓存", "error", err)
-			jitter := time.Duration(rand.Int64N(int64(backoff/2 + 1)))
-			if !sleepContext(d.ctx, backoff+jitter) {
-				return
-			}
-			backoff = min(backoff*2, maxBackoff)
 			continue
 		}
-		backoff = time.Second
-	}
-}
-
-func (d *Discovery) syncServices() error {
-	names, err := d.listServices()
-	if err != nil {
-		return err
-	}
-	active := make(map[string]struct{}, len(names))
-	for _, name := range names {
-		active[name] = struct{}{}
-	}
-
-	// 取消不再存在的服务的订阅
-	d.subMu.Lock()
-	for name, param := range d.subscribed {
-		if _, ok := active[name]; !ok {
-			_ = d.client.Unsubscribe(param)
-			delete(d.subscribed, name)
-			d.cache.RemoveService(name)
+		registeredAt := ""
+		if !v.RegisteredAt.IsZero() {
+			registeredAt = v.RegisteredAt.Format(time.RFC3339Nano)
 		}
-	}
-	d.subMu.Unlock()
-
-	for _, name := range names {
-		if err := d.ctx.Err(); err != nil {
-			return err
-		}
-		instances, err := d.client.SelectAllInstances(vo.SelectAllInstancesParam{
-			ServiceName: name,
-			GroupName:   d.groupName,
-			Clusters:    d.clusters,
-		})
-		if err != nil {
-			return fmt.Errorf("获取 nacos 服务 %q 实例失败: %w", name, err)
-		}
-		d.cache.SetService(name, convertInstances(name, instances))
-		if err := d.ensureSubscribed(name); err != nil {
-			return fmt.Errorf("订阅 nacos 服务 %q 失败: %w", name, err)
-		}
-	}
-	d.cache.SetAvailable(true)
-	return nil
-}
-
-func (d *Discovery) listServices() ([]string, error) {
-	if len(d.staticServices) > 0 {
-		return d.staticServices, nil
-	}
-	const pageSize = 100
-	var all []string
-	for page := uint32(1); ; page++ {
-		if err := d.ctx.Err(); err != nil {
-			return nil, err
-		}
-		res, err := d.client.GetAllServicesInfo(vo.GetAllServiceInfoParam{
-			GroupName: d.groupName,
-			PageNo:    page,
-			PageSize:  pageSize,
-		})
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, res.Doms...)
-		if len(res.Doms) < pageSize || int64(len(all)) >= res.Count {
-			break
-		}
-	}
-	return all, nil
-}
-
-func (d *Discovery) ensureSubscribed(serviceName string) error {
-	d.subMu.Lock()
-	if _, exists := d.subscribed[serviceName]; exists {
-		d.subMu.Unlock()
-		return nil
-	}
-	param := &vo.SubscribeParam{
-		ServiceName: serviceName,
-		GroupName:   d.groupName,
-		Clusters:    d.clusters,
-		SubscribeCallback: func(services []model.Instance, err error) {
-			if err != nil {
-				d.cache.SetAvailable(false)
-				return
-			}
-			d.cache.SetService(serviceName, convertInstances(serviceName, services))
-		},
-	}
-	d.subscribed[serviceName] = param
-	d.subMu.Unlock()
-
-	if err := d.client.Subscribe(param); err != nil {
-		d.subMu.Lock()
-		delete(d.subscribed, serviceName)
-		d.subMu.Unlock()
-		return err
-	}
-	return nil
-}
-
-func convertInstances(serviceName string, raw []model.Instance) []discovery.ServiceInstance {
-	result := make([]discovery.ServiceInstance, 0, len(raw))
-	for _, item := range raw {
-		if item.Ip == "" || item.Port == 0 || item.Port > 65535 {
-			continue
-		}
-		meta := maps.Clone(item.Metadata)
-		status := discovery.StatusDown
-		if item.Healthy && item.Enable {
+		status := v.Status
+		if status == "" {
 			status = discovery.StatusUp
 		}
-		if meta["status"] == discovery.StatusDraining {
-			status = discovery.StatusDraining
-		}
-		weight := int(math.Round(item.Weight))
-		if weight <= 0 {
-			weight = 1
-		}
-		id := meta["instance_id"]
-		if id == "" {
-			id = item.InstanceId
-		}
-		if id == "" {
-			id = fmt.Sprintf("%s-%s-%d", serviceName, item.Ip, item.Port)
-		}
-		result = append(result, discovery.ServiceInstance{
-			ID:           id,
-			Name:         serviceName,
-			Host:         item.Ip,
-			Port:         int(item.Port),
-			Weight:       weight,
-			Version:      meta["version"],
+		grouped[v.Name] = append(grouped[v.Name], discovery.ServiceInstance{
+			ID:           v.ID,
+			Name:         v.Name,
+			Host:         host,
+			Port:         port,
+			Weight:       v.Weight,
+			Version:      v.Version,
 			Status:       status,
-			RegisteredAt: meta["registered_at"],
-			Metadata:     meta,
+			RegisteredAt: registeredAt,
+			Metadata:     v.Metadata,
 		})
 	}
-	return result
-}
-
-func sleepContext(ctx context.Context, d time.Duration) bool {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
+	cache.Replace(grouped, snapshot.Err == nil)
 }
 
 // GetSnapshot 获取当前可用实例快照。
 func (d *Discovery) GetSnapshot(serviceName string) (discovery.InstanceSnapshot, error) {
-	return d.cache.GetSnapshot(serviceName)
+	return d.ensureCache().GetSnapshot(serviceName)
 }
 
 // GetInstances 返回可用实例副本。
 func (d *Discovery) GetInstances(serviceName string) ([]discovery.ServiceInstance, error) {
-	return d.cache.GetInstances(serviceName)
+	return d.ensureCache().GetInstances(serviceName)
 }
 
 // Inventory 返回管理面只读清单。
 func (d *Discovery) Inventory() discovery.Inventory {
-	return d.cache.Inventory()
+	return d.ensureCache().Inventory()
 }
 
 // Ping 检查 Nacos 服务列表查询是否可达。
-func (d *Discovery) Ping(_ context.Context) error {
-	if d.client == nil {
-		return errors.New("nacos client not initialized")
+func (d *Discovery) Ping(ctx context.Context) error {
+	if d.backend == nil {
+		return errors.New("nacos backend not initialized")
 	}
-	_, err := d.client.GetAllServicesInfo(vo.GetAllServiceInfoParam{
-		GroupName: d.groupName,
-		PageNo:    1,
-		PageSize:  1,
-	})
-	return err
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return d.backend.PingScope(ctx, d.scope)
 }
 
-// Stop 退订所有服务并关闭 Nacos 客户端。
+// Stop 释放订阅并关闭 Nacos 后端。
 func (d *Discovery) Stop() error {
+	var err error
 	d.stopMu.Do(func() {
-		if d.cancel != nil {
-			d.cancel()
+		if d.sub != nil {
+			d.sub.Close()
 		}
 		if d.done != nil {
 			<-d.done
 		}
-		d.subMu.Lock()
-		for name, param := range d.subscribed {
-			if d.client != nil {
-				_ = d.client.Unsubscribe(param)
-			}
-			delete(d.subscribed, name)
-		}
-		d.subMu.Unlock()
-		if d.client != nil {
-			d.client.CloseClient()
-		}
-		if d.ownedTempDir != "" {
-			_ = os.RemoveAll(d.ownedTempDir)
+		if d.backend != nil {
+			err = d.backend.Close()
 		}
 	})
-	return nil
+	return err
 }
