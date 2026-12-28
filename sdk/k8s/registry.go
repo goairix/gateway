@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/goairix/gateway/sdk"
@@ -90,15 +91,22 @@ var (
 //
 // 在 Kubernetes 环境中，Pod 的上下线与摘流由 kubelet readinessProbe 与 EndpointSlice Controller 托管，
 // 因此 Register / Deregister / SetStatus 均返回 sdk.ErrRegistrationNotSupported。
+type setEntry struct {
+	set         *sdk.InstanceSet
+	pinned      bool
+	subscribers int
+}
+
 type Registry struct {
 	namespace string
 	portName  string
 	informer  cache.SharedIndexInformer
 
 	mu       sync.RWMutex
-	sets     map[string]*sdk.InstanceSet
+	sets     map[string]*setEntry
 	latest   map[string][]sdk.ServiceInstance
 	closed   bool
+	synced   atomic.Bool
 	stopCh   chan struct{}
 	done     chan struct{}
 	stopOnce sync.Once
@@ -160,16 +168,21 @@ func NewWithClient(client kubernetes.Interface, opts ...Option) (*Registry, erro
 		namespace: o.namespace,
 		portName:  o.portName,
 		informer:  informer,
-		sets:      make(map[string]*sdk.InstanceSet),
+		sets:      make(map[string]*setEntry),
 		latest:    make(map[string][]sdk.ServiceInstance),
 		stopCh:    make(chan struct{}),
 		done:      make(chan struct{}),
 	}
 
+	onEvent := func() {
+		if r.synced.Load() {
+			r.rebuild()
+		}
+	}
 	_, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    func(any) { r.rebuild() },
-		UpdateFunc: func(any, any) { r.rebuild() },
-		DeleteFunc: func(any) { r.rebuild() },
+		AddFunc:    func(any) { onEvent() },
+		UpdateFunc: func(any, any) { onEvent() },
+		DeleteFunc: func(any) { onEvent() },
 	})
 	if err != nil {
 		return nil, fmt.Errorf("注册 EndpointSlice 事件处理器失败: %w", err)
@@ -186,6 +199,7 @@ func NewWithClient(client kubernetes.Interface, opts ...Option) (*Registry, erro
 		_ = r.Close()
 		return nil, errors.New("等待 kubernetes EndpointSlice 缓存同步超时")
 	}
+	r.synced.Store(true)
 	r.rebuild()
 	return r, nil
 }
@@ -207,41 +221,60 @@ func (r *Registry) SetStatus(context.Context, sdk.ServiceInstance, string) error
 
 // GetInstances 返回按服务名持续同步更新的动态实例集。
 func (r *Registry) GetInstances(ctx context.Context, serviceName string) (*sdk.InstanceSet, error) {
+	set, _, err := r.acquireSet(ctx, serviceName, true)
+	return set, err
+}
+
+// SubscribeInstances 返回动态实例集与释放回调；引用计数归零且未被 GetInstances 固定时释放内存。
+func (r *Registry) SubscribeInstances(ctx context.Context, serviceName string) (*sdk.InstanceSet, func(), error) {
+	return r.acquireSet(ctx, serviceName, false)
+}
+
+func (r *Registry) acquireSet(ctx context.Context, serviceName string, pin bool) (*sdk.InstanceSet, func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if serviceName == "" {
-		return sdk.NewInstanceSet(nil), nil
+		return sdk.NewInstanceSet(nil), func() {}, nil
 	}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.closed {
-		return nil, context.Canceled
+		r.mu.Unlock()
+		return nil, nil, context.Canceled
 	}
-	set := r.sets[serviceName]
-	if set == nil {
-		set = sdk.NewInstanceSet(r.latest[serviceName])
-		r.sets[serviceName] = set
+	entry := r.sets[serviceName]
+	if entry == nil {
+		entry = &setEntry{set: sdk.NewInstanceSet(r.latest[serviceName])}
+		r.sets[serviceName] = entry
 	}
-	return set, nil
-}
+	if pin {
+		entry.pinned = true
+		r.mu.Unlock()
+		return entry.set, nil, nil
+	}
+	entry.subscribers++
+	r.mu.Unlock()
 
-// SubscribeInstances 返回动态实例集与释放回调（共享底层 Informer）。
-func (r *Registry) SubscribeInstances(ctx context.Context, serviceName string) (*sdk.InstanceSet, func(), error) {
-	set, err := r.GetInstances(ctx, serviceName)
-	if err != nil {
-		return nil, nil, err
-	}
-	return set, func() {}, nil
+	release := sync.OnceFunc(func() {
+		r.mu.Lock()
+		entry.subscribers--
+		if entry.subscribers == 0 && !entry.pinned && r.sets[serviceName] == entry {
+			delete(r.sets, serviceName)
+		}
+		r.mu.Unlock()
+	})
+	return entry.set, release, nil
 }
 
 func (r *Registry) rebuild() {
 	objs := r.informer.GetStore().List()
 	grouped := make(map[string][]sdk.ServiceInstance)
+	bareNamespaces := make(map[string]map[string]struct{})
+	bareInstances := make(map[string][]sdk.ServiceInstance)
 
 	for _, obj := range objs {
 		slice, ok := obj.(*discoveryv1.EndpointSlice)
@@ -276,7 +309,7 @@ func (r *Registry) rebuild() {
 				}
 				id := fmt.Sprintf("%s/%s:%d", slice.Namespace, addr, port)
 				if ep.TargetRef != nil && ep.TargetRef.Name != "" {
-					id = fmt.Sprintf("%s/%s:%d", slice.Namespace, ep.TargetRef.Name, port)
+					id = fmt.Sprintf("%s/%s/%s:%d", slice.Namespace, ep.TargetRef.Name, addr, port)
 				}
 				meta := map[string]string{"namespace": slice.Namespace}
 				if zone != "" {
@@ -298,17 +331,29 @@ func (r *Registry) rebuild() {
 			}
 		}
 
-		grouped[serviceName] = append(grouped[serviceName], readyInstances...)
-		if r.namespace == "" && slice.Namespace != "" {
-			fqn := serviceName + "." + slice.Namespace
-			grouped[fqn] = append(grouped[fqn], readyInstances...)
+		if r.namespace != "" || slice.Namespace == "" {
+			grouped[serviceName] = append(grouped[serviceName], readyInstances...)
+			continue
+		}
+		fqn := serviceName + "." + slice.Namespace
+		grouped[fqn] = append(grouped[fqn], readyInstances...)
+		if bareNamespaces[serviceName] == nil {
+			bareNamespaces[serviceName] = make(map[string]struct{})
+		}
+		bareNamespaces[serviceName][slice.Namespace] = struct{}{}
+		bareInstances[serviceName] = append(bareInstances[serviceName], readyInstances...)
+	}
+
+	for svc, nsSet := range bareNamespaces {
+		if len(nsSet) == 1 {
+			grouped[svc] = bareInstances[svc]
 		}
 	}
 
 	r.mu.Lock()
 	r.latest = grouped
-	for name, set := range r.sets {
-		set.Update(grouped[name])
+	for name, entry := range r.sets {
+		entry.set.Update(grouped[name])
 	}
 	r.mu.Unlock()
 }

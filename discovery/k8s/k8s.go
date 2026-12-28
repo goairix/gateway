@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/goairix/gateway/discovery"
@@ -47,6 +48,7 @@ type Discovery struct {
 
 	stopCh chan struct{}
 	done   chan struct{}
+	synced atomic.Bool
 	stopMu sync.Once
 }
 
@@ -114,10 +116,16 @@ func NewWithClient(client kubernetes.Interface, cfg *Config) (*Discovery, error)
 		done:      make(chan struct{}),
 	}
 
+	onEvent := func() {
+		// 初始同步完成前跳过事件回调，避免 N 个初始 EndpointSlice 触发 O(N²) 全量重建。
+		if d.synced.Load() {
+			d.rebuild()
+		}
+	}
 	_, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    func(any) { d.rebuild() },
-		UpdateFunc: func(any, any) { d.rebuild() },
-		DeleteFunc: func(any) { d.rebuild() },
+		AddFunc:    func(any) { onEvent() },
+		UpdateFunc: func(any, any) { onEvent() },
+		DeleteFunc: func(any) { onEvent() },
 	})
 	if err != nil {
 		return nil, fmt.Errorf("注册 EndpointSlice 事件处理器失败: %w", err)
@@ -134,6 +142,7 @@ func NewWithClient(client kubernetes.Interface, cfg *Config) (*Discovery, error)
 		_ = d.Stop()
 		return nil, errors.New("等待 kubernetes EndpointSlice 缓存同步超时")
 	}
+	d.synced.Store(true)
 	d.rebuild()
 	return d, nil
 }
@@ -141,6 +150,8 @@ func NewWithClient(client kubernetes.Interface, cfg *Config) (*Discovery, error)
 func (d *Discovery) rebuild() {
 	objs := d.informer.GetStore().List()
 	grouped := make(map[string][]discovery.ServiceInstance)
+	bareNamespaces := make(map[string]map[string]struct{})
+	bareInstances := make(map[string][]discovery.ServiceInstance)
 
 	for _, obj := range objs {
 		slice, ok := obj.(*discoveryv1.EndpointSlice)
@@ -169,9 +180,10 @@ func (d *Discovery) rebuild() {
 				if addr == "" {
 					continue
 				}
+				// 包含 addr 避免双栈（IPv4+IPv6）Pod 生成重复实例 ID。
 				id := fmt.Sprintf("%s/%s:%d", slice.Namespace, addr, port)
 				if ep.TargetRef != nil && ep.TargetRef.Name != "" {
-					id = fmt.Sprintf("%s/%s:%d", slice.Namespace, ep.TargetRef.Name, port)
+					id = fmt.Sprintf("%s/%s/%s:%d", slice.Namespace, ep.TargetRef.Name, addr, port)
 				}
 				meta := map[string]string{
 					"namespace": slice.Namespace,
@@ -195,11 +207,23 @@ func (d *Discovery) rebuild() {
 			}
 		}
 
-		// 单命名空间模式直接用 serviceName；全命名空间模式同时支持 serviceName 与 serviceName.namespace。
-		grouped[serviceName] = append(grouped[serviceName], instances...)
-		if d.namespace == "" && slice.Namespace != "" {
-			fqn := serviceName + "." + slice.Namespace
-			grouped[fqn] = append(grouped[fqn], instances...)
+		if d.namespace != "" || slice.Namespace == "" {
+			grouped[serviceName] = append(grouped[serviceName], instances...)
+			continue
+		}
+		// 全命名空间模式始终按 FQN（service.namespace）索引；仅当同名短服务在全集群唯一命名空间出现时才建立短名别名，防止跨租户流量劫持。
+		fqn := serviceName + "." + slice.Namespace
+		grouped[fqn] = append(grouped[fqn], instances...)
+		if bareNamespaces[serviceName] == nil {
+			bareNamespaces[serviceName] = make(map[string]struct{})
+		}
+		bareNamespaces[serviceName][slice.Namespace] = struct{}{}
+		bareInstances[serviceName] = append(bareInstances[serviceName], instances...)
+	}
+
+	for svc, nsSet := range bareNamespaces {
+		if len(nsSet) == 1 {
+			grouped[svc] = bareInstances[svc]
 		}
 	}
 

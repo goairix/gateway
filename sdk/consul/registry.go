@@ -182,13 +182,15 @@ type Registry struct {
 
 	ctx       context.Context
 	cancel    context.CancelFunc
-	mu        sync.RWMutex
-	instances map[instanceKey]*registeredEntry
-	watches   map[string]*serviceWatch
-	closed    bool
-	closeOnce sync.Once
-	closeErr  error
-	wg        sync.WaitGroup
+	mu         sync.RWMutex
+	registerMu sync.Mutex // 串行化 Register，避免并发同 key 注册孤立 keepaliveLoop
+	transport  *http.Transport
+	instances  map[instanceKey]*registeredEntry
+	watches    map[string]*serviceWatch
+	closed     bool
+	closeOnce  sync.Once
+	closeErr   error
+	wg         sync.WaitGroup
 }
 
 // NewRegistry 创建 Consul 服务注册与发现客户端。
@@ -211,17 +213,31 @@ func NewRegistry(address string, opts ...Option) (*Registry, error) {
 	apiCfg.Datacenter = o.datacenter
 	apiCfg.Namespace = o.namespace
 	apiCfg.WaitTime = o.waitTime
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
 	if o.tlsConfig != nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.TLSClientConfig = o.tlsConfig
-		apiCfg.Transport = tr
+	}
+	apiCfg.Transport = tr
+	// 为 Consul Agent/Health HTTP 请求设定明确总超时，防止半开 TCP 导致 Register/Deregister/Close 无限阻塞。
+	clientTimeout := max(o.waitTime+o.dialTimeout, 15*time.Second)
+	apiCfg.HttpClient = &http.Client{
+		Transport: tr,
+		Timeout:   clientTimeout,
 	}
 
 	client, err := consulapi.NewClient(apiCfg)
 	if err != nil {
+		tr.CloseIdleConnections()
 		return nil, fmt.Errorf("初始化 consul 客户端失败: %w", err)
 	}
-	return newWithClient(client, o), nil
+	reg := newWithClient(client, o)
+	reg.transport = tr
+	return reg, nil
 }
 
 func newWithClient(client *consulapi.Client, o *options) *Registry {
@@ -266,6 +282,9 @@ func (r *Registry) Register(ctx context.Context, i sdk.ServiceInstance) (sdk.Ser
 		i.RegisteredAt = time.Now().UTC()
 	}
 
+	r.registerMu.Lock()
+	defer r.registerMu.Unlock()
+
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -273,6 +292,9 @@ func (r *Registry) Register(ctx context.Context, i sdk.ServiceInstance) (sdk.Ser
 	}
 	key := instanceKey{i.Name, i.ID}
 	prev := r.instances[key]
+	if prev != nil {
+		delete(r.instances, key)
+	}
 	r.mu.Unlock()
 
 	if prev != nil {
@@ -494,6 +516,9 @@ func (r *Registry) watchLoop(ctx context.Context, w *serviceWatch) {
 	for {
 		if ctx.Err() != nil {
 			if first {
+				w.mu.Lock()
+				w.err = ctx.Err()
+				w.mu.Unlock()
 				close(w.ready)
 			}
 			return
@@ -732,6 +757,9 @@ func (r *Registry) Close() error {
 			if err := r.client.Agent().ServiceDeregister(e.inst.ID); err != nil {
 				errs = append(errs, err)
 			}
+		}
+		if r.transport != nil {
+			r.transport.CloseIdleConnections()
 		}
 		r.closeErr = errors.Join(errs...)
 	})

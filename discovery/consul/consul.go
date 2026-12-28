@@ -33,6 +33,7 @@ type Config = discovery.ConsulConfig
 // Discovery 基于 Consul Catalog + Health API 的服务发现实现。
 type Discovery struct {
 	client          *consulapi.Client
+	transport       *http.Transport
 	cfg             Config
 	passingOnly     bool
 	waitTime        time.Duration
@@ -92,20 +93,29 @@ func New(cfg *Config) (*Discovery, error) {
 	if err != nil {
 		return nil, fmt.Errorf("构建 consul TLS 配置失败: %w", err)
 	}
+	var ownedTransport *http.Transport
 	if tlsCfg != nil {
-		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.TLSClientConfig = tlsCfg
-		apiCfg.Transport = transport
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			ownedTransport = base.Clone()
+		} else {
+			ownedTransport = &http.Transport{}
+		}
+		ownedTransport.TLSClientConfig = tlsCfg
+		apiCfg.Transport = ownedTransport
 	}
 
 	client, err := consulapi.NewClient(apiCfg)
 	if err != nil {
+		if ownedTransport != nil {
+			ownedTransport.CloseIdleConnections()
+		}
 		return nil, fmt.Errorf("初始化 consul 客户端失败: %w", err)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &Discovery{
 		client:          client,
+		transport:       ownedTransport,
 		cfg:             *cfg,
 		passingOnly:     passingOnly,
 		waitTime:        waitTime,
@@ -123,6 +133,9 @@ func New(cfg *Config) (*Discovery, error) {
 	if err != nil {
 		cancel()
 		close(d.done)
+		if ownedTransport != nil {
+			ownedTransport.CloseIdleConnections()
+		}
 		return nil, fmt.Errorf("首次同步 consul 服务失败: %w", err)
 	}
 
@@ -166,9 +179,14 @@ func (d *Discovery) syncOnce(ctx context.Context, waitIndex uint64) (uint64, err
 	serviceNames := d.cfg.Services
 	var nextIndex uint64
 	if len(serviceNames) == 0 {
+		// 将 Catalog 阻塞等待上限约束在 refreshInterval 内，避免健康检查变更因 Catalog 索引不推进而出现长盲区。
+		pollWait := min(d.waitTime, d.refreshInterval)
+		if pollWait <= 0 {
+			pollWait = 5 * time.Second
+		}
 		q := &consulapi.QueryOptions{
 			WaitIndex: waitIndex,
-			WaitTime:  d.waitTime,
+			WaitTime:  pollWait,
 		}
 		q = q.WithContext(ctx)
 		catalog, meta, err := d.client.Catalog().Services(q)
@@ -235,6 +253,9 @@ func convertServiceEntry(name string, entry *consulapi.ServiceEntry, passingOnly
 	} else if agg == consulapi.HealthCritical || agg == consulapi.HealthMaint {
 		status = discovery.StatusDown
 	}
+	if entry.Service.Meta["status"] == discovery.StatusDraining {
+		status = discovery.StatusDraining
+	}
 
 	weight := 1
 	if entry.Service.Weights.Passing > 0 {
@@ -253,14 +274,15 @@ func convertServiceEntry(name string, entry *consulapi.ServiceEntry, passingOnly
 
 	meta := maps.Clone(entry.Service.Meta)
 	return discovery.ServiceInstance{
-		ID:       id,
-		Name:     name,
-		Host:     host,
-		Port:     port,
-		Weight:   weight,
-		Version:  entry.Service.Meta["version"],
-		Status:   status,
-		Metadata: meta,
+		ID:           id,
+		Name:         name,
+		Host:         host,
+		Port:         port,
+		Weight:       weight,
+		Version:      entry.Service.Meta["version"],
+		Status:       status,
+		RegisteredAt: entry.Service.Meta["registered_at"],
+		Metadata:     meta,
 	}, true
 }
 
@@ -299,22 +321,22 @@ func (d *Discovery) Inventory() discovery.Inventory {
 	return d.cache.Inventory()
 }
 
-// Ping 检查 Consul 集群 Leader 是否可达。
+// Ping 检查 Consul 集群连通性（受 ctx 与 timeout 约束，不会无限挂起）。
 func (d *Discovery) Ping(ctx context.Context) error {
 	if d.client == nil {
 		return errors.New("consul client not initialized")
 	}
-	leader, err := d.client.Status().Leader()
-	if err != nil {
-		return err
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if leader == "" {
-		return errors.New("consul cluster has no leader")
-	}
-	return nil
+	pingCtx, cancel := context.WithTimeout(ctx, d.timeout)
+	defer cancel()
+	q := (&consulapi.QueryOptions{}).WithContext(pingCtx)
+	_, _, err := d.client.Catalog().Services(q)
+	return err
 }
 
-// Stop 停止后台监听。
+// Stop 停止后台监听并关闭自有 TLS 连接池。
 func (d *Discovery) Stop() error {
 	d.stopMu.Do(func() {
 		if d.cancel != nil {
@@ -322,6 +344,9 @@ func (d *Discovery) Stop() error {
 		}
 		if d.done != nil {
 			<-d.done
+		}
+		if d.transport != nil {
+			d.transport.CloseIdleConnections()
 		}
 	})
 	return nil

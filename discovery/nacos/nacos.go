@@ -44,6 +44,7 @@ type Discovery struct {
 	clusters        []string
 	staticServices  []string
 	refreshInterval time.Duration
+	ownedTempDir    string
 
 	cache *discovery.Cache
 
@@ -73,13 +74,21 @@ func New(cfg *Config) (*Discovery, error) {
 	if logLevel == "" {
 		logLevel = "warn"
 	}
+	var ownedTempDir string
 	logDir := cfg.LogDir
-	if logDir == "" {
-		logDir = filepath.Join(os.TempDir(), "gateway-nacos", "log")
-	}
 	cacheDir := cfg.CacheDir
-	if cacheDir == "" {
-		cacheDir = filepath.Join(os.TempDir(), "gateway-nacos", "cache")
+	if logDir == "" || cacheDir == "" {
+		tmp, err := os.MkdirTemp("", "gateway-nacos-*")
+		if err != nil {
+			return nil, fmt.Errorf("创建 nacos 私有临时目录失败: %w", err)
+		}
+		ownedTempDir = tmp
+		if logDir == "" {
+			logDir = filepath.Join(tmp, "log")
+		}
+		if cacheDir == "" {
+			cacheDir = filepath.Join(tmp, "cache")
+		}
 	}
 
 	clientCfg := constant.NewClientConfig(
@@ -100,9 +109,20 @@ func New(cfg *Config) (*Discovery, error) {
 		ServerConfigs: serverConfigs,
 	})
 	if err != nil {
+		if ownedTempDir != "" {
+			_ = os.RemoveAll(ownedTempDir)
+		}
 		return nil, fmt.Errorf("初始化 nacos 客户端失败: %w", err)
 	}
-	return newWithClient(client, cfg)
+	d, err := newWithClient(client, cfg)
+	if err != nil {
+		if ownedTempDir != "" {
+			_ = os.RemoveAll(ownedTempDir)
+		}
+		return nil, err
+	}
+	d.ownedTempDir = ownedTempDir
+	return d, nil
 }
 
 func newWithClient(client naming_client.INamingClient, cfg *Config) (*Discovery, error) {
@@ -294,28 +314,35 @@ func convertInstances(serviceName string, raw []model.Instance) []discovery.Serv
 		if item.Ip == "" || item.Port == 0 || item.Port > 65535 {
 			continue
 		}
+		meta := maps.Clone(item.Metadata)
 		status := discovery.StatusDown
 		if item.Healthy && item.Enable {
 			status = discovery.StatusUp
+		}
+		if meta["status"] == discovery.StatusDraining {
+			status = discovery.StatusDraining
 		}
 		weight := int(math.Round(item.Weight))
 		if weight <= 0 {
 			weight = 1
 		}
-		id := item.InstanceId
+		id := meta["instance_id"]
+		if id == "" {
+			id = item.InstanceId
+		}
 		if id == "" {
 			id = fmt.Sprintf("%s-%s-%d", serviceName, item.Ip, item.Port)
 		}
-		meta := maps.Clone(item.Metadata)
 		result = append(result, discovery.ServiceInstance{
-			ID:       id,
-			Name:     serviceName,
-			Host:     item.Ip,
-			Port:     int(item.Port),
-			Weight:   weight,
-			Version:  meta["version"],
-			Status:   status,
-			Metadata: meta,
+			ID:           id,
+			Name:         serviceName,
+			Host:         item.Ip,
+			Port:         int(item.Port),
+			Weight:       weight,
+			Version:      meta["version"],
+			Status:       status,
+			RegisteredAt: meta["registered_at"],
+			Metadata:     meta,
 		})
 	}
 	return result
@@ -379,6 +406,9 @@ func (d *Discovery) Stop() error {
 		d.subMu.Unlock()
 		if d.client != nil {
 			d.client.CloseClient()
+		}
+		if d.ownedTempDir != "" {
+			_ = os.RemoveAll(d.ownedTempDir)
 		}
 	})
 	return nil

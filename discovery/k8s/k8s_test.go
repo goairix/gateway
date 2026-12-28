@@ -81,9 +81,9 @@ func TestK8sDiscovery_EndpointSliceWatchAndStatus(t *testing.T) {
 	for _, inst := range inv.Services[0].Instances {
 		statusByID[inst.ID] = inst.Status
 	}
-	if statusByID["prod/user-pod-1:8080"] != discovery.StatusUp ||
-		statusByID["prod/user-pod-2:8080"] != discovery.StatusDraining ||
-		statusByID["prod/user-pod-3:8080"] != discovery.StatusDown {
+	if statusByID["prod/user-pod-1/10.244.0.10:8080"] != discovery.StatusUp ||
+		statusByID["prod/user-pod-2/10.244.0.11:8080"] != discovery.StatusDraining ||
+		statusByID["prod/user-pod-3/10.244.0.12:8080"] != discovery.StatusDown {
 		t.Fatalf("unexpected status mapping: %+v", statusByID)
 	}
 
@@ -115,5 +115,47 @@ func TestK8sDiscovery_EndpointSliceWatchAndStatus(t *testing.T) {
 func TestK8sDriverRegistered(t *testing.T) {
 	if _, err := discovery.Open("k8s", nil); err == nil {
 		t.Fatal("expected error for nil k8s config")
+	}
+}
+
+func TestK8sDiscovery_AllNamespacePreventsCrossTenantHijack(t *testing.T) {
+	prodSlice := &discoveryv1.EndpointSlice{
+		ObjectMeta:  metav1.ObjectMeta{Name: "pay-1", Namespace: "prod", Labels: map[string]string{discoveryv1.LabelServiceName: "payment"}},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Ports:       []discoveryv1.EndpointPort{{Name: strPtr("http"), Port: int32Ptr(8080)}},
+		Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"10.0.1.1"}, Conditions: discoveryv1.EndpointConditions{Ready: boolPtr(true)}}},
+	}
+	otherSlice := &discoveryv1.EndpointSlice{
+		ObjectMeta:  metav1.ObjectMeta{Name: "pay-2", Namespace: "sandbox", Labels: map[string]string{discoveryv1.LabelServiceName: "payment"}},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Ports:       []discoveryv1.EndpointPort{{Name: strPtr("http"), Port: int32Ptr(8080)}},
+		Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"10.0.9.9"}, Conditions: discoveryv1.EndpointConditions{Ready: boolPtr(true)}}},
+	}
+	uniqueSlice := &discoveryv1.EndpointSlice{
+		ObjectMeta:  metav1.ObjectMeta{Name: "auth-1", Namespace: "prod", Labels: map[string]string{discoveryv1.LabelServiceName: "auth"}},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Ports:       []discoveryv1.EndpointPort{{Name: strPtr("http"), Port: int32Ptr(8080)}},
+		Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"10.0.2.2"}, Conditions: discoveryv1.EndpointConditions{Ready: boolPtr(true)}}},
+	}
+
+	client := fake.NewSimpleClientset(prodSlice, otherSlice, uniqueSlice)
+	d, err := NewWithClient(client, &Config{Namespace: "", PortName: "http", Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Stop()
+
+	// Ambiguous bare service name across 2 namespaces must NOT mix endpoints
+	if _, err := d.GetInstances("payment"); err == nil {
+		t.Fatal("expected ambiguous cross-namespace bare 'payment' lookup to fail")
+	}
+	prodPay, err := d.GetInstances("payment.prod")
+	if err != nil || len(prodPay) != 1 || prodPay[0].Host != "10.0.1.1" {
+		t.Fatalf("payment.prod=%+v err=%v", prodPay, err)
+	}
+	// Unique service name across cluster still resolves by bare name and FQN
+	authInsts, err := d.GetInstances("auth")
+	if err != nil || len(authInsts) != 1 || authInsts[0].Host != "10.0.2.2" {
+		t.Fatalf("unique bare auth=%+v err=%v", authInsts, err)
 	}
 }

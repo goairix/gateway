@@ -50,8 +50,6 @@ func defaultOptions() *options {
 		clusterName:    "DEFAULT",
 		timeout:        5 * time.Second,
 		logLevel:       "warn",
-		logDir:         filepath.Join(os.TempDir(), "gateway-sdk-nacos", "log"),
-		cacheDir:       filepath.Join(os.TempDir(), "gateway-sdk-nacos", "cache"),
 		healthInterval: 5 * time.Second,
 	}
 }
@@ -146,11 +144,12 @@ var (
 type instanceKey struct{ name, id string }
 
 type registeredEntry struct {
-	mu      sync.Mutex
-	inst    sdk.ServiceInstance
-	desired string
-	cancel  context.CancelFunc
-	done    chan struct{}
+	mu          sync.Mutex
+	inst        sdk.ServiceInstance
+	desired     string
+	lastEnabled bool
+	cancel      context.CancelFunc
+	done        chan struct{}
 }
 
 type serviceWatch struct {
@@ -163,18 +162,21 @@ type serviceWatch struct {
 
 // Registry 基于 Nacos NamingClient 实现 gateway SDK 的服务注册与发现（兼容 Nacos v2 / v3）。
 type Registry struct {
-	client naming_client.INamingClient
-	opts   *options
+	client       naming_client.INamingClient
+	opts         *options
+	ownedTempDir string
 
-	ctx       context.Context
-	cancel    context.CancelFunc
-	mu        sync.RWMutex
-	instances map[instanceKey]*registeredEntry
-	watches   map[string]*serviceWatch
-	closed    bool
-	closeOnce sync.Once
-	closeErr  error
-	wg        sync.WaitGroup
+	ctx        context.Context
+	cancel     context.CancelFunc
+	mu         sync.RWMutex
+	registerMu sync.Mutex // 串行化 Register，避免并发同 key 注册孤立 healthLoop
+	watchMu    sync.Mutex // 串行化首次 Subscribe，消除 publish-before-subscribe 竞态
+	instances  map[instanceKey]*registeredEntry
+	watches    map[string]*serviceWatch
+	closed     bool
+	closeOnce  sync.Once
+	closeErr   error
+	wg         sync.WaitGroup
 }
 
 // NewRegistry 创建 Nacos 服务注册与发现客户端。
@@ -191,6 +193,23 @@ func NewRegistry(addresses []string, opts ...Option) (*Registry, error) {
 		}
 	}
 
+	var ownedTempDir string
+	logDir := o.logDir
+	cacheDir := o.cacheDir
+	if logDir == "" || cacheDir == "" {
+		tmp, err := os.MkdirTemp("", "gateway-sdk-nacos-*")
+		if err != nil {
+			return nil, fmt.Errorf("创建 nacos 私有临时目录失败: %w", err)
+		}
+		ownedTempDir = tmp
+		if logDir == "" {
+			logDir = filepath.Join(tmp, "log")
+		}
+		if cacheDir == "" {
+			cacheDir = filepath.Join(tmp, "cache")
+		}
+	}
+
 	clientCfg := constant.NewClientConfig(
 		constant.WithNamespaceId(o.namespaceID),
 		constant.WithTimeoutMs(uint64(o.timeout.Milliseconds())),
@@ -200,17 +219,22 @@ func NewRegistry(addresses []string, opts ...Option) (*Registry, error) {
 		constant.WithAccessKey(o.accessKey),
 		constant.WithSecretKey(o.secretKey),
 		constant.WithLogLevel(o.logLevel),
-		constant.WithLogDir(o.logDir),
-		constant.WithCacheDir(o.cacheDir),
+		constant.WithLogDir(logDir),
+		constant.WithCacheDir(cacheDir),
 	)
 	client, err := clients.NewNamingClient(vo.NacosClientParam{
 		ClientConfig:  clientCfg,
 		ServerConfigs: serverConfigs,
 	})
 	if err != nil {
+		if ownedTempDir != "" {
+			_ = os.RemoveAll(ownedTempDir)
+		}
 		return nil, fmt.Errorf("初始化 nacos 客户端失败: %w", err)
 	}
-	return newWithClient(client, o), nil
+	reg := newWithClient(client, o)
+	reg.ownedTempDir = ownedTempDir
+	return reg, nil
 }
 
 func newWithClient(client naming_client.INamingClient, o *options) *Registry {
@@ -285,6 +309,9 @@ func (r *Registry) Register(ctx context.Context, i sdk.ServiceInstance) (sdk.Ser
 		i.RegisteredAt = time.Now().UTC()
 	}
 
+	r.registerMu.Lock()
+	defer r.registerMu.Unlock()
+
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -292,6 +319,9 @@ func (r *Registry) Register(ctx context.Context, i sdk.ServiceInstance) (sdk.Ser
 	}
 	key := instanceKey{i.Name, i.ID}
 	prev := r.instances[key]
+	if prev != nil {
+		delete(r.instances, key)
+	}
 	r.mu.Unlock()
 
 	if prev != nil && prev.cancel != nil {
@@ -308,8 +338,9 @@ func (r *Registry) Register(ctx context.Context, i sdk.ServiceInstance) (sdk.Ser
 	}
 
 	entry := &registeredEntry{
-		inst:    cloneInstance(i),
-		desired: i.Status,
+		inst:        cloneInstance(i),
+		desired:     i.Status,
+		lastEnabled: i.Status == sdk.StatusUp,
 	}
 	if r.opts.healthChecker != nil {
 		probeCtx, probeCancel := context.WithCancel(r.ctx)
@@ -366,13 +397,17 @@ func (r *Registry) SetStatus(ctx context.Context, i sdk.ServiceInstance, status 
 	instCopy := cloneInstance(entry.inst)
 	entry.mu.Unlock()
 
-	ok, err := r.client.UpdateInstance(r.buildUpdateParam(instCopy, status == sdk.StatusUp))
+	enable := status == sdk.StatusUp
+	ok, err := r.client.UpdateInstance(r.buildUpdateParam(instCopy, enable))
 	if err != nil {
 		return fmt.Errorf("更新 nacos 实例状态失败: %w", err)
 	}
 	if !ok {
 		return errors.New("更新 nacos 实例状态返回失败")
 	}
+	entry.mu.Lock()
+	entry.lastEnabled = enable
+	entry.mu.Unlock()
 	return nil
 }
 
@@ -476,6 +511,9 @@ func (r *Registry) acquireWatch(ctx context.Context, serviceName string, pin boo
 		},
 	}
 
+	r.watchMu.Lock()
+	defer r.watchMu.Unlock()
+
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -491,6 +529,19 @@ func (r *Registry) acquireWatch(ctx context.Context, serviceName string, pin boo
 		r.mu.Unlock()
 		return existing.set, r.makeRelease(serviceName, existing), nil
 	}
+	r.mu.Unlock()
+
+	// 先完成 Subscribe 再发布到 r.watches，避免并发订阅者在 Subscribe 前收到未就绪或失败的 watch。
+	if err := r.client.Subscribe(param); err != nil {
+		return nil, nil, fmt.Errorf("订阅 nacos 服务 %q 失败: %w", serviceName, err)
+	}
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		_ = r.client.Unsubscribe(param)
+		return nil, nil, context.Canceled
+	}
 	w := &serviceWatch{
 		name:   serviceName,
 		set:    set,
@@ -502,15 +553,6 @@ func (r *Registry) acquireWatch(ctx context.Context, serviceName string, pin boo
 	}
 	r.watches[serviceName] = w
 	r.mu.Unlock()
-
-	if err := r.client.Subscribe(param); err != nil {
-		r.mu.Lock()
-		if r.watches[serviceName] == w {
-			delete(r.watches, serviceName)
-		}
-		r.mu.Unlock()
-		return nil, nil, fmt.Errorf("订阅 nacos 服务 %q 失败: %w", serviceName, err)
-	}
 
 	if pin {
 		return set, nil, nil
@@ -539,7 +581,6 @@ func (r *Registry) healthLoop(ctx context.Context, entry *registeredEntry) {
 
 	ticker := time.NewTicker(r.opts.healthInterval)
 	defer ticker.Stop()
-	lastEnabled := true
 
 	for {
 		select {
@@ -552,13 +593,16 @@ func (r *Registry) healthLoop(ctx context.Context, entry *registeredEntry) {
 
 			entry.mu.Lock()
 			desiredUp := entry.desired == sdk.StatusUp
+			lastEnabled := entry.lastEnabled
 			instCopy := cloneInstance(entry.inst)
 			entry.mu.Unlock()
 
 			wantEnabled := err == nil && desiredUp
 			if wantEnabled != lastEnabled {
 				if _, upErr := r.client.UpdateInstance(r.buildUpdateParam(instCopy, wantEnabled)); upErr == nil {
-					lastEnabled = wantEnabled
+					entry.mu.Lock()
+					entry.lastEnabled = wantEnabled
+					entry.mu.Unlock()
 				}
 			}
 		}
@@ -703,6 +747,9 @@ func (r *Registry) Close() error {
 			}
 		}
 		r.client.CloseClient()
+		if r.ownedTempDir != "" {
+			_ = os.RemoveAll(r.ownedTempDir)
+		}
 		r.closeErr = errors.Join(errs...)
 	})
 	return r.closeErr
