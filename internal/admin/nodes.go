@@ -264,6 +264,9 @@ func routeDifferences(expected, reported []config.RouteSummary) []string {
 				{"路径前缀", w.Prefix, a.Prefix}, {"目标服务", w.Service, a.Service}, {"超时", w.Timeout, a.Timeout},
 				{"鉴权", w.Auth, a.Auth}, {"协议", w.Type, a.Type}, {"负载均衡", w.LoadBalancer, a.LoadBalancer},
 				{"移除前缀", strconv.FormatBool(w.StripPrefix), strconv.FormatBool(a.StripPrefix)},
+				{"限流 QPS", strconv.Itoa(w.RateLimitQPS), strconv.Itoa(a.RateLimitQPS)},
+				{"重试次数", strconv.Itoa(w.RetryCount), strconv.Itoa(a.RetryCount)},
+				{"熔断", strconv.FormatBool(w.CircuitBreakerEnabled), strconv.FormatBool(a.CircuitBreakerEnabled)},
 			}
 			if a.CanaryServices == nil {
 				if len(w.CanaryServices) > 0 {

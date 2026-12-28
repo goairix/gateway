@@ -46,12 +46,33 @@ type Change struct {
 	RollbackID string       `json:"rollback_id"`
 }
 
+type AuthSchemeSummary struct {
+	Name       string   `json:"name"`
+	Type       string   `json:"type"`
+	Header     string   `json:"header,omitempty"`
+	Query      string   `json:"query,omitempty"`
+	Algorithms []string `json:"algorithms,omitempty"`
+}
+
+type GlobalPolicies struct {
+	DiscoveryType        string              `json:"discovery_type"`
+	MaxRequestBodySize   int64               `json:"max_request_body_size"`
+	RateLimitAlgorithm   string              `json:"rate_limit_algorithm"`
+	RateLimitMaxKeys     int                 `json:"rate_limit_max_keys"`
+	RequestSignEnabled   bool                `json:"request_sign_enabled"`
+	RequestSignAlgorithm string              `json:"request_sign_algorithm,omitempty"`
+	CORSOrigins          []string            `json:"cors_origins"`
+	TrustedProxiesCount  int                 `json:"trusted_proxies_count"`
+	AuthSchemeDetails    []AuthSchemeSummary `json:"auth_scheme_details"`
+}
+
 type Snapshot struct {
 	ServiceControls              []config.ServiceControl
 	Version, Digest, RoutePrefix string
 	Routes                       []config.RouteConfig
 	History                      []Record
 	AuthSchemes                  []string
+	Policies                     *GlobalPolicies
 }
 
 type Record struct {
@@ -207,12 +228,43 @@ func loadDocument(local, remote []byte, revision int64) (document, error) {
 	d.Version = fmt.Sprintf("%d-%x", revision, sha256.Sum256(local))
 	d.History = []Record{}
 	d.AuthSchemes = []string{}
+	schemeDetails := make([]AuthSchemeSummary, 0, len(cfg.AuthSchemes))
 	for name, scheme := range cfg.AuthSchemes {
 		if scheme.Usable() {
 			d.AuthSchemes = append(d.AuthSchemes, name)
+			detail := AuthSchemeSummary{Name: name, Type: scheme.Type}
+			switch scheme.Type {
+			case "jwt":
+				if scheme.JWT != nil {
+					detail.Header = scheme.JWT.Header
+					detail.Algorithms = slices.Clone(scheme.JWT.Algorithms)
+				}
+			case "api_key":
+				if scheme.APIKey != nil {
+					detail.Header = scheme.APIKey.Header
+					detail.Query = scheme.APIKey.Query
+				}
+			}
+			schemeDetails = append(schemeDetails, detail)
 		}
 	}
 	slices.Sort(d.AuthSchemes)
+	slices.SortFunc(schemeDetails, func(a, b AuthSchemeSummary) int { return strings.Compare(a.Name, b.Name) })
+	corsOrigins := cfg.CORS.AllowedOrigins
+	if corsOrigins == nil {
+		corsOrigins = []string{}
+	}
+	d.Policies = &GlobalPolicies{
+		DiscoveryType:        cfg.Discovery.Type,
+		MaxRequestBodySize:   cfg.Server.MaxRequestBodySize,
+		RateLimitAlgorithm:   cfg.RateLimit.Algorithm,
+		RateLimitMaxKeys:     cfg.RateLimit.MaxKeys,
+		RequestSignEnabled:   cfg.RequestSign.Enabled,
+		RequestSignAlgorithm: cfg.RequestSign.Algorithm,
+		CORSOrigins:          slices.Clone(corsOrigins),
+		TrustedProxiesCount:  len(cfg.Server.TrustedProxies),
+		AuthSchemeDetails:    schemeDetails,
+	}
 	return d, nil
 }
 

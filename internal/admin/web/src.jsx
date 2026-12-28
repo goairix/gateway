@@ -47,6 +47,22 @@ function GlobalPrefix({ value }) {
   )
 }
 
+function governanceBadges(route) {
+  const tags = []
+  if (route.rate_limit_qps > 0) tags.push({ kind: 'limit', text: `限流 ${route.rate_limit_qps} QPS` })
+  if (route.retry_count > 0) {
+    const conds = route.retry_conditions?.length ? ` (${route.retry_conditions.join(',')})` : ''
+    tags.push({ kind: 'retry', text: `重试 ${route.retry_count}次${conds}` })
+  }
+  if (route.circuit_breaker_enabled) {
+    tags.push({
+      kind: 'cb',
+      text: `熔断 ${route.circuit_breaker_threshold || 5}次/${route.circuit_breaker_timeout || '30s'}`,
+    })
+  }
+  return tags
+}
+
 function RouteTable({ routes, change }) {
   if (!routes?.length) return <p className="empty">暂无路由配置</p>
   return (
@@ -56,46 +72,67 @@ function RouteTable({ routes, change }) {
           <tr>
             <th>路由名称</th>
             <th>路由前缀</th>
-            <th>协议</th>
+            <th>协议 / 负载</th>
             <th>目标服务</th>
             <th>超时</th>
             <th>鉴权</th>
+            <th>治理策略</th>
             {change && <th>操作</th>}
           </tr>
         </thead>
         <tbody>
-          {routes.map((route) => (
-            <tr key={route.name}>
-              <td className="strong">{route.name}</td>
-              <td>
-                <code>{route.prefix}</code>
-              </td>
-              <td>{route.type === 'websocket' ? 'WebSocket' : (route.type || 'http').toUpperCase()}</td>
-              <td>
-                {route.service}
-                {route.canary_services == null && <small className="protocol">灰度候选未上报</small>}
-                {route.canary_services?.length > 0 && (
-                  <small className="protocol">灰度候选 · {route.canary_services.join('、')}</small>
-                )}
-              </td>
-              <td>
-                <code>{route.timeout || '—'}</code>
-              </td>
-              <td>{auth(route.auth)}</td>
-              {change && (
+          {routes.map((route) => {
+            const tags = governanceBadges(route)
+            return (
+              <tr key={route.name}>
+                <td className="strong">{route.name}</td>
                 <td>
-                  <div className="actions">
-                    <button className="link" onClick={() => change('update', route)}>
-                      编辑
-                    </button>
-                    <button className="link danger" onClick={() => change('delete', route)}>
-                      删除
-                    </button>
-                  </div>
+                  <code>{route.prefix}</code>
+                  {route.strip_prefix && <small className="protocol">剥离前缀</small>}
                 </td>
-              )}
-            </tr>
-          ))}
+                <td>
+                  {route.type === 'websocket' ? 'WebSocket' : (route.type || 'http').toUpperCase()}
+                  <small className="protocol">{route.load_balancer || 'round_robin'}</small>
+                </td>
+                <td>
+                  {route.service}
+                  {route.canary_services == null && <small className="protocol">灰度候选未上报</small>}
+                  {route.canary_services?.length > 0 && (
+                    <small className="protocol">灰度候选 · {route.canary_services.join('、')}</small>
+                  )}
+                </td>
+                <td>
+                  <code>{route.timeout || '—'}</code>
+                </td>
+                <td>{auth(route.auth)}</td>
+                <td>
+                  {tags.length ? (
+                    <div className="gov-pills">
+                      {tags.map((t) => (
+                        <span key={t.text} className={'gov-pill ' + t.kind}>
+                          {t.text}
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <span className="muted">默认直通</span>
+                  )}
+                </td>
+                {change && (
+                  <td>
+                    <div className="actions">
+                      <button className="link" onClick={() => change('update', route)}>
+                        编辑
+                      </button>
+                      <button className="link danger" onClick={() => change('delete', route)}>
+                        删除
+                      </button>
+                    </div>
+                  </td>
+                )}
+              </tr>
+            )
+          })}
         </tbody>
       </table>
     </div>
@@ -170,6 +207,12 @@ const emptyRoute = {
   strip_prefix: false,
   auth_scheme: '',
   auth_mode: 'required',
+  rate_limit_qps: '',
+  retry_count: '',
+  retry_conditions: ['5xx', 'timeout'],
+  circuit_breaker_enabled: false,
+  circuit_breaker_threshold: '5',
+  circuit_breaker_timeout: '30s',
 }
 const actions = {
   publish: '发布',
@@ -185,9 +228,23 @@ const actions = {
 }
 
 function formValues(route) {
-  return Object.fromEntries(
-    Object.entries(emptyRoute).map(([key, fallback]) => [key, route?.[key] || fallback]),
-  )
+  return {
+    name: route?.name || '',
+    prefix: route?.prefix || '',
+    service: route?.service || '',
+    type: route?.type || 'http',
+    timeout: route?.timeout || '5s',
+    load_balancer: route?.load_balancer || 'round_robin',
+    strip_prefix: Boolean(route?.strip_prefix),
+    auth_scheme: route?.auth_scheme || '',
+    auth_mode: route?.auth_mode || 'required',
+    rate_limit_qps: route?.rate_limit_qps > 0 ? String(route.rate_limit_qps) : '',
+    retry_count: route?.retry_count > 0 ? String(route.retry_count) : '',
+    retry_conditions: route?.retry_conditions?.length ? [...route.retry_conditions] : ['5xx', 'timeout'],
+    circuit_breaker_enabled: Boolean(route?.circuit_breaker_enabled),
+    circuit_breaker_threshold: route?.circuit_breaker_threshold > 0 ? String(route.circuit_breaker_threshold) : '5',
+    circuit_breaker_timeout: route?.circuit_breaker_timeout || '30s',
+  }
 }
 
 function changeBody(draft, fields, reason, weight) {
@@ -204,11 +261,46 @@ function changeBody(draft, fields, reason, weight) {
   if (draft.operation === 'delete') return body
   const original = formValues(draft.route)
   body.fields = {}
-  for (const [key, value] of Object.entries(fields)) {
+  const basicKeys = ['name', 'prefix', 'service', 'type', 'timeout', 'load_balancer', 'strip_prefix', 'auth_scheme', 'auth_mode']
+  for (const key of basicKeys) {
+    const value = fields[key]
     if (key === 'auth_mode' && !fields.auth_scheme) continue
     const normalized = typeof value === 'string' ? value.trim() : value
     const enablingAuth = key === 'auth_mode' && !original.auth_scheme && fields.auth_scheme
     if (!draft.route || normalized !== original[key] || enablingAuth) body.fields[key] = normalized
+  }
+
+  const nextQPS = fields.rate_limit_qps === '' ? 0 : Number(fields.rate_limit_qps)
+  const origQPS = original.rate_limit_qps === '' ? 0 : Number(original.rate_limit_qps)
+  if ((!draft.route && nextQPS > 0) || (draft.route && nextQPS !== origQPS)) {
+    body.fields.rate_limit_qps = nextQPS
+  }
+
+  const nextRetry = fields.retry_count === '' ? 0 : Number(fields.retry_count)
+  const origRetry = original.retry_count === '' ? 0 : Number(original.retry_count)
+  const condChanged = JSON.stringify(fields.retry_conditions) !== JSON.stringify(original.retry_conditions)
+  if ((!draft.route && nextRetry > 0) || (draft.route && nextRetry !== origRetry)) {
+    body.fields.retry_count = nextRetry
+    if (nextRetry > 0) body.fields.retry_conditions = fields.retry_conditions
+  } else if (draft.route && nextRetry > 0 && condChanged) {
+    body.fields.retry_conditions = fields.retry_conditions
+  }
+
+  const cbOn = Boolean(fields.circuit_breaker_enabled)
+  const origCbOn = Boolean(original.circuit_breaker_enabled)
+  const nextThreshold = Number(fields.circuit_breaker_threshold || 5)
+  const origThreshold = Number(original.circuit_breaker_threshold || 5)
+  const nextCbTimeout = (fields.circuit_breaker_timeout || '30s').trim()
+  const origCbTimeout = original.circuit_breaker_timeout
+  if ((!draft.route && cbOn) || (draft.route && cbOn !== origCbOn)) {
+    body.fields.circuit_breaker_enabled = cbOn
+    if (cbOn) {
+      body.fields.circuit_breaker_threshold = nextThreshold
+      body.fields.circuit_breaker_timeout = nextCbTimeout
+    }
+  } else if (draft.route && cbOn && (nextThreshold !== origThreshold || nextCbTimeout !== origCbTimeout)) {
+    body.fields.circuit_breaker_threshold = nextThreshold
+    body.fields.circuit_breaker_timeout = nextCbTimeout
   }
   return body
 }
@@ -278,6 +370,74 @@ function RouteFields({ values, setValues, schemes, globalPrefix }) {
         />
         转发时移除路由前缀
       </label>
+      <div className="gov-section">
+        <strong>流量治理与容错（v1.0）</strong>
+        <div className="fieldgrid">
+          <label>
+            路由限流 QPS
+            <input
+              type="number"
+              min="0"
+              step="1"
+              placeholder="留空或 0 表示关闭"
+              {...field('rate_limit_qps')}
+            />
+          </label>
+          <label>
+            幂等重试次数（0-10）
+            <input
+              type="number"
+              min="0"
+              max="10"
+              step="1"
+              placeholder="0 表示不重试"
+              {...field('retry_count')}
+            />
+          </label>
+          {Number(values.retry_count) > 0 && (
+            <div className="retry-conds">
+              <span>重试触发条件</span>
+              <div className="cond-checks">
+                {['5xx', 'timeout', 'connect_error'].map((cond) => (
+                  <label key={cond} className="checkbox inline-check">
+                    <input
+                      type="checkbox"
+                      checked={values.retry_conditions.includes(cond)}
+                      onChange={(e) => {
+                        const next = e.target.checked
+                          ? [...values.retry_conditions, cond]
+                          : values.retry_conditions.filter((c) => c !== cond)
+                        setValues({ ...values, retry_conditions: next })
+                      }}
+                    />
+                    {cond}
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+          <label className="checkbox">
+            <input
+              type="checkbox"
+              checked={values.circuit_breaker_enabled}
+              onChange={(e) => setValues({ ...values, circuit_breaker_enabled: e.target.checked })}
+            />
+            启用实例级熔断器
+          </label>
+          {values.circuit_breaker_enabled && (
+            <>
+              <label>
+                连续失败熔断阈值
+                <input type="number" min="1" step="1" {...field('circuit_breaker_threshold')} />
+              </label>
+              <label>
+                熔断恢复等待时长
+                <input placeholder="例如 30s" {...field('circuit_breaker_timeout')} />
+              </label>
+            </>
+          )}
+        </div>
+      </div>
       <div className="path-example">
         <GlobalPrefix value={globalPrefix} />
         （只读）
@@ -542,11 +702,34 @@ function RoutePage({ routes, selected, change, version, globalPrefix, mode, envi
   )
 }
 
+function formatBytes(n) {
+  if (!n || n <= 0) return '不限制'
+  if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(n % (1024 * 1024) === 0 ? 0 : 1) + ' MiB'
+  if (n >= 1024) return (n / 1024).toFixed(0) + ' KiB'
+  return n + ' B'
+}
+
+const discoveryLabels = {
+  static: '静态配置',
+  etcd: 'etcd 注册中心',
+  consul: 'Consul 注册中心',
+  nacos: 'Nacos 注册中心',
+  k8s: 'Kubernetes EndpointSlice',
+}
+
 function ConfigInfo({ state, collapsible = false }) {
+  const p = state.policies
   const fields = [
     ['环境', state.environment],
-    ['配置来源', state.mode === 'etcd' ? 'etcd' : '静态 YAML'],
+    ['配置来源', state.mode === 'etcd' ? 'etcd（可写）' : '静态 YAML（只读）'],
+    ['服务发现', p?.discovery_type ? discoveryLabels[p.discovery_type] || p.discovery_type : '—'],
     ['全局路径前缀', state.configuration_error ? '未知' : (state.route_prefix ?? '未上报')],
+    ['默认请求体上限', p ? formatBytes(p.max_request_body_size) : '—'],
+    ['限流引擎', p ? `${p.rate_limit_algorithm || 'sliding_window'} · 上限 ${fmt(p.rate_limit_max_keys || 100000)} IP` : '—'],
+    ['请求签名', p ? (p.request_sign_enabled ? `已启用 (${p.request_sign_algorithm || 'hmac-sha256'})` : '未启用') : '—'],
+    ['CORS 允许来源', p ? (p.cors_origins?.length ? p.cors_origins.join(', ') : '未配置') : '—'],
+    ['可信代理 CIDR', p ? (p.trusted_proxies_count > 0 ? `${p.trusted_proxies_count} 条` : '仅 RemoteAddr') : '—'],
+    ['认证方案', p?.auth_scheme_details?.length ? p.auth_scheme_details.map((s) => `${s.name} (${s.type}${s.algorithms?.length ? '/' + s.algorithms.join(',') : ''})`).join('、') : '无'],
     ['配置版本', state.version],
     ['摘要', state.digest],
   ]
@@ -562,7 +745,7 @@ function ConfigInfo({ state, collapsible = false }) {
   )
   return collapsible ? (
     <details className="card supplement">
-      <summary>配置快照</summary>
+      <summary>配置与安全策略快照</summary>
       {fieldsList}
     </details>
   ) : (
@@ -570,7 +753,7 @@ function ConfigInfo({ state, collapsible = false }) {
       <div className="cardhead">
         <h2>
           <Icon name="shield" />
-          配置快照
+          配置与安全策略
         </h2>
       </div>
       {fieldsList}
@@ -840,6 +1023,7 @@ function App({ initialUser, signedOut }) {
   const [updated, setUpdated] = useState('')
   const [view, setView] = useState(locationView)
   const [minutes, setMinutes] = useState(5)
+  const [autoRefresh, setAutoRefresh] = useState(true)
   const [received, setReceived] = useState(Date.now)
   useEffect(() => {
     function navigate() {
@@ -871,7 +1055,7 @@ function App({ initialUser, signedOut }) {
       timer
     async function poll() {
       await refresh()
-      if (!stopped) timer = window.setTimeout(poll, 5000)
+      if (!stopped && autoRefresh) timer = window.setTimeout(poll, 5000)
     }
     poll()
     return () => {
@@ -879,7 +1063,7 @@ function App({ initialUser, signedOut }) {
       clearTimeout(timer)
       latest.current++
     }
-  }, [refresh])
+  }, [refresh, autoRefresh])
   const routes = state?.routes || [],
     nodes = state?.nodes || [],
     history = state?.history || []
@@ -955,13 +1139,20 @@ function App({ initialUser, signedOut }) {
             <div>
               <h1>{page === 'overview' ? '网关总览' : pages[page]}</h1>
               <p className="sub">
-                {updated ? '上次成功刷新 ' + updated + ' · 每 5 秒轮询' : '正在读取网关状态'}
+                {updated
+                  ? '上次成功刷新 ' + updated + (autoRefresh ? ' · 每 5 秒轮询' : ' · 自动刷新已暂停')
+                  : '正在读取网关状态'}
               </p>
             </div>
-            <button onClick={refresh}>
-              <Icon name="refresh" size={15} />
-              刷新状态
-            </button>
+            <div className="pagehead-actions">
+              <button onClick={() => setAutoRefresh((v) => !v)}>
+                {autoRefresh ? '暂停轮询' : '恢复轮询'}
+              </button>
+              <button onClick={refresh}>
+                <Icon name="refresh" size={15} />
+                刷新状态
+              </button>
+            </div>
           </div>
           {error && (
             <div role="alert" className="error">

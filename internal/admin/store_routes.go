@@ -14,15 +14,21 @@ import (
 )
 
 type RouteFields struct {
-	Name         *string `json:"name"`
-	Prefix       *string `json:"prefix"`
-	Service      *string `json:"service"`
-	Type         *string `json:"type"`
-	Timeout      *string `json:"timeout"`
-	LoadBalancer *string `json:"load_balancer"`
-	StripPrefix  *bool   `json:"strip_prefix"`
-	AuthScheme   *string `json:"auth_scheme"`
-	AuthMode     *string `json:"auth_mode"`
+	Name                    *string   `json:"name"`
+	Prefix                  *string   `json:"prefix"`
+	Service                 *string   `json:"service"`
+	Type                    *string   `json:"type"`
+	Timeout                 *string   `json:"timeout"`
+	LoadBalancer            *string   `json:"load_balancer"`
+	StripPrefix             *bool     `json:"strip_prefix"`
+	AuthScheme              *string   `json:"auth_scheme"`
+	AuthMode                *string   `json:"auth_mode"`
+	RateLimitQPS            *int      `json:"rate_limit_qps"`
+	RetryCount              *int      `json:"retry_count"`
+	RetryConditions         *[]string `json:"retry_conditions"`
+	CircuitBreakerEnabled   *bool     `json:"circuit_breaker_enabled"`
+	CircuitBreakerThreshold *int      `json:"circuit_breaker_threshold"`
+	CircuitBreakerTimeout   *string   `json:"circuit_breaker_timeout"`
 }
 
 func invalid(message string) error { return fmt.Errorf("%w：%s", ErrInvalid, message) }
@@ -61,6 +67,27 @@ func (f RouteFields) validate() error {
 	}
 	if f.AuthScheme != nil && *f.AuthScheme == "" && f.AuthMode != nil && *f.AuthMode != "" {
 		return invalid("移除认证时不能指定模式")
+	}
+	if f.RateLimitQPS != nil && *f.RateLimitQPS < 0 {
+		return invalid("限流 QPS 不能为负")
+	}
+	if f.RetryCount != nil && (*f.RetryCount < 0 || *f.RetryCount > 10) {
+		return invalid("重试次数须在 0 到 10 之间")
+	}
+	if f.RetryConditions != nil {
+		for _, cond := range *f.RetryConditions {
+			if !slices.Contains([]string{"5xx", "timeout", "connect_error"}, cond) {
+				return invalid("重试条件仅支持 5xx / timeout / connect_error")
+			}
+		}
+	}
+	if f.CircuitBreakerThreshold != nil && *f.CircuitBreakerThreshold <= 0 {
+		return invalid("熔断阈值须为正整数")
+	}
+	if f.CircuitBreakerTimeout != nil && *f.CircuitBreakerTimeout != "" {
+		if value, err := time.ParseDuration(*f.CircuitBreakerTimeout); err != nil || value <= 0 {
+			return invalid("熔断恢复超时须为正数时长")
+		}
 	}
 	return nil
 }
@@ -274,6 +301,21 @@ func (d *document) patchRoutes(root, routes *yaml.Node) error {
 				return err
 			}
 		}
+		if f.RateLimitQPS != nil {
+			if err := e.patchRateLimit(route, *f.RateLimitQPS); err != nil {
+				return err
+			}
+		}
+		if f.RetryCount != nil || f.RetryConditions != nil {
+			if err := e.patchRetry(route, *f); err != nil {
+				return err
+			}
+		}
+		if f.CircuitBreakerEnabled != nil || f.CircuitBreakerThreshold != nil || f.CircuitBreakerTimeout != nil {
+			if err := e.patchCircuitBreaker(route, *f); err != nil {
+				return err
+			}
+		}
 	}
 	// Deleting a route or auth subtree must not detach anchors referenced elsewhere.
 	present := map[*yaml.Node]bool{}
@@ -315,6 +357,89 @@ func (e yamlEdit) patchAuth(route *yaml.Node, f RouteFields) error {
 	}
 	if f.AuthMode != nil {
 		return e.scalar(a, "mode", "!!str", *f.AuthMode)
+	}
+	return nil
+}
+
+func (e yamlEdit) patchRateLimit(route *yaml.Node, qps int) error {
+	if qps == 0 {
+		i, err := e.slot(route, "middleware")
+		if err != nil || i == 0 {
+			return err
+		}
+		m := route.Content[i]
+		return removeField(e, m, "rate_limit")
+	}
+	m, err := e.node(route, "middleware", yaml.MappingNode)
+	if err != nil {
+		return err
+	}
+	rl, err := e.node(m, "rate_limit", yaml.MappingNode)
+	if err != nil {
+		return err
+	}
+	if err := e.scalar(rl, "enabled", "!!bool", "true"); err != nil {
+		return err
+	}
+	return e.scalar(rl, "qps", "!!int", strconv.Itoa(qps))
+}
+
+func (e yamlEdit) patchRetry(route *yaml.Node, f RouteFields) error {
+	if f.RetryCount != nil && *f.RetryCount == 0 {
+		return removeField(e, route, "retry")
+	}
+	rt, err := e.node(route, "retry", yaml.MappingNode)
+	if err != nil {
+		return err
+	}
+	if f.RetryCount != nil {
+		if err := e.scalar(rt, "count", "!!int", strconv.Itoa(*f.RetryCount)); err != nil {
+			return err
+		}
+	}
+	var conds []string
+	if f.RetryConditions != nil {
+		conds = *f.RetryConditions
+	} else if f.RetryCount != nil && *f.RetryCount > 0 {
+		if idx, err := e.slot(rt, "conditions"); err == nil && idx == 0 {
+			conds = []string{"5xx", "timeout"}
+		}
+	}
+	if conds != nil {
+		seq, err := e.node(rt, "conditions", yaml.SequenceNode)
+		if err != nil {
+			return err
+		}
+		seq.Content = make([]*yaml.Node, 0, len(conds))
+		for _, cond := range conds {
+			seq.Content = append(seq.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: cond})
+		}
+	}
+	return nil
+}
+
+func (e yamlEdit) patchCircuitBreaker(route *yaml.Node, f RouteFields) error {
+	if f.CircuitBreakerEnabled != nil && !*f.CircuitBreakerEnabled {
+		return removeField(e, route, "circuit_breaker")
+	}
+	cb, err := e.node(route, "circuit_breaker", yaml.MappingNode)
+	if err != nil {
+		return err
+	}
+	if f.CircuitBreakerEnabled != nil {
+		if err := e.scalar(cb, "enabled", "!!bool", "true"); err != nil {
+			return err
+		}
+	}
+	if f.CircuitBreakerThreshold != nil {
+		if err := e.scalar(cb, "threshold", "!!int", strconv.Itoa(*f.CircuitBreakerThreshold)); err != nil {
+			return err
+		}
+	}
+	if f.CircuitBreakerTimeout != nil && *f.CircuitBreakerTimeout != "" {
+		if err := e.scalar(cb, "timeout", "!!str", *f.CircuitBreakerTimeout); err != nil {
+			return err
+		}
 	}
 	return nil
 }

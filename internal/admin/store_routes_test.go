@@ -196,3 +196,63 @@ func TestDeleteOrRemoveReferencedYamlAnchors(t *testing.T) {
 		}
 	}
 }
+
+func TestRouteGovernanceEditAndUndo(t *testing.T) {
+	local := []byte("routes: [{name: orders, prefix: /orders, service: order-svc}]")
+	d, err := loadDocument(local, nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qps, retryCount, cbEnabled, cbThreshold := 200, 3, true, 4
+	cbTimeout := "45s"
+	conds := []string{"5xx", "timeout", "connect_error"}
+	rec := Record{ID: "TESTGOVERNANCE000000000001", Actor: "ops", Reason: "enable governance", Action: "update"}
+	changes, data, snap, err := d.prepareRelease(Change{
+		Operation: "update",
+		Route:     "orders",
+		Fields: &RouteFields{
+			RateLimitQPS:            &qps,
+			RetryCount:              &retryCount,
+			RetryConditions:         &conds,
+			CircuitBreakerEnabled:   &cbEnabled,
+			CircuitBreakerThreshold: &cbThreshold,
+			CircuitBreakerTimeout:   &cbTimeout,
+		},
+	}, nil, &rec)
+	if err != nil {
+		t.Fatalf("prepareRelease failed: %v", err)
+	}
+	if len(changes) < 3 {
+		t.Fatalf("expected >= 3 governance changes, got %v", changes)
+	}
+
+	next, err := loadDocument(local, data, 2)
+	if err != nil {
+		t.Fatalf("loadDocument(next) failed: %v", err)
+	}
+	r := next.Routes[0]
+	if r.Middleware.RateLimit == nil || !r.Middleware.RateLimit.Enabled || r.Middleware.RateLimit.QPS != 200 {
+		t.Fatalf("unexpected rate limit: %+v", r.Middleware.RateLimit)
+	}
+	if r.Retry.Count != 3 || len(r.Retry.Conditions) != 3 {
+		t.Fatalf("unexpected retry: %+v", r.Retry)
+	}
+	if r.CircuitBreaker == nil || !r.CircuitBreaker.Enabled || r.CircuitBreaker.Threshold != 4 || r.CircuitBreaker.Timeout != 45*1e9 {
+		t.Fatalf("unexpected circuit breaker: %+v", r.CircuitBreaker)
+	}
+
+	// Undo must cleanly restore all three governance sections to unset.
+	undoRec := Record{ID: "TESTGOVERNANCE000000000002", Actor: "ops", Reason: "undo", Action: "rollback", RollbackID: rec.ID}
+	_, restored, _, err := next.prepareRelease(Change{RollbackID: rec.ID}, snap, &undoRec)
+	if err != nil {
+		t.Fatalf("undo prepareRelease failed: %v", err)
+	}
+	afterUndo, err := loadDocument(local, restored, 3)
+	if err != nil {
+		t.Fatalf("loadDocument(afterUndo) failed: %v", err)
+	}
+	r2 := afterUndo.Routes[0]
+	if r2.Middleware.RateLimit != nil || r2.Retry.Count != 0 || r2.CircuitBreaker != nil {
+		t.Fatalf("undo did not clear governance fields: rl=%+v retry=%+v cb=%+v", r2.Middleware.RateLimit, r2.Retry, r2.CircuitBreaker)
+	}
+}

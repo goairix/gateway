@@ -29,7 +29,7 @@ type releasePatch struct {
 type releaseField struct{ Path, Before, After string }
 
 var routeScalarFields = []string{"name", "prefix", "service", "type", "timeout", "load_balancer", "strip_prefix"}
-var publicRouteFields = slices.Concat(routeScalarFields, []string{"middleware.auth.scheme", "middleware.auth.mode"})
+var publicRouteFields = slices.Concat(routeScalarFields, []string{"middleware.auth.scheme", "middleware.auth.mode", "middleware.rate_limit", "retry", "circuit_breaker"})
 
 func (p releasePatch) valid() bool {
 	if p.Undo != 1 || len(p.Fields) == 0 {
@@ -199,6 +199,15 @@ func (d *document) releaseDiff(next *document, c Change) (releasePatch, error) {
 				paths = append(paths, "middleware.auth.scheme", "middleware.auth.mode")
 			}
 		}
+		if c.Fields != nil && c.Fields.RateLimitQPS != nil {
+			paths = append(paths, "middleware.rate_limit")
+		}
+		if c.Fields != nil && (c.Fields.RetryCount != nil || c.Fields.RetryConditions != nil) {
+			paths = append(paths, "retry")
+		}
+		if c.Fields != nil && (c.Fields.CircuitBreakerEnabled != nil || c.Fields.CircuitBreakerThreshold != nil || c.Fields.CircuitBreakerTimeout != nil) {
+			paths = append(paths, "circuit_breaker")
+		}
 	}
 	for _, path := range paths {
 		a, b := lookup(old, path), lookup(newNode, path)
@@ -331,7 +340,26 @@ func (f releaseField) description() []string {
 		}
 		return lines
 	}
+	if f.Path == "middleware.rate_limit" || f.Path == "retry" || f.Path == "circuit_breaker" {
+		return []string{f.Path + "  " + summarizeGovernanceNode(f.Path, a) + " → " + summarizeGovernanceNode(f.Path, b)}
+	}
 	return []string{f.Path + "  " + displayValue(a) + " → " + displayValue(b)}
+}
+
+func summarizeGovernanceNode(path string, n *yaml.Node) string {
+	if n == nil {
+		return "未启用"
+	}
+	switch path {
+	case "middleware.rate_limit":
+		return fmt.Sprintf("QPS=%s", displayValue(lookup(n, "qps")))
+	case "retry":
+		return fmt.Sprintf("count=%s", displayValue(lookup(n, "count")))
+	case "circuit_breaker":
+		return fmt.Sprintf("threshold=%s, timeout=%s", displayValue(lookup(n, "threshold")), displayValue(lookup(n, "timeout")))
+	default:
+		return "已设置"
+	}
 }
 func presence(s string) string {
 	if s == "" {

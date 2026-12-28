@@ -107,6 +107,7 @@ func (c Console) loadState(ctx context.Context) ([]byte, error) {
 		"configuration_error": configError, "service_controls": snap.ServiceControls,
 		"auth_schemes": snap.AuthSchemes, "route_prefix": snap.RoutePrefix,
 		"routes": routes, "nodes": nodes, "history": snap.History,
+		"policies":             snap.Policies,
 		"node_discovery_error": observation.discoveryError,
 	})
 }

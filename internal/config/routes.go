@@ -69,17 +69,23 @@ func stateDigest(value any) string {
 // RouteSummary contains the route fields that may be returned to the console.
 // In particular, rewrite headers and authentication credentials are private.
 type RouteSummary struct {
-	CanaryServices []string `json:"canary_services"`
-	Name           string   `json:"name"`
-	Prefix         string   `json:"prefix"`
-	Service        string   `json:"service"`
-	Timeout        string   `json:"timeout"`
-	Auth           string   `json:"auth"`
-	Type           string   `json:"type"`
-	LoadBalancer   string   `json:"load_balancer"`
-	StripPrefix    bool     `json:"strip_prefix"`
-	AuthScheme     string   `json:"auth_scheme"`
-	AuthMode       string   `json:"auth_mode"`
+	CanaryServices          []string `json:"canary_services"`
+	Name                    string   `json:"name"`
+	Prefix                  string   `json:"prefix"`
+	Service                 string   `json:"service"`
+	Timeout                 string   `json:"timeout"`
+	Auth                    string   `json:"auth"`
+	Type                    string   `json:"type"`
+	LoadBalancer            string   `json:"load_balancer"`
+	StripPrefix             bool     `json:"strip_prefix"`
+	AuthScheme              string   `json:"auth_scheme"`
+	AuthMode                string   `json:"auth_mode"`
+	RateLimitQPS            int      `json:"rate_limit_qps,omitempty"`
+	RetryCount              int      `json:"retry_count,omitempty"`
+	RetryConditions         []string `json:"retry_conditions,omitempty"`
+	CircuitBreakerEnabled   bool     `json:"circuit_breaker_enabled,omitempty"`
+	CircuitBreakerThreshold int      `json:"circuit_breaker_threshold,omitempty"`
+	CircuitBreakerTimeout   string   `json:"circuit_breaker_timeout,omitempty"`
 }
 
 func SummarizeRoutes(routes []RouteConfig) []RouteSummary {
@@ -104,6 +110,25 @@ func SummarizeRoutes(routes []RouteConfig) []RouteSummary {
 			if len(a.Rules) > 0 {
 				route.Auth += fmt.Sprintf("（%d 条子路径规则）", len(a.Rules))
 			}
+		}
+		if rl := r.Middleware.RateLimit; rl != nil && rl.Enabled && rl.QPS > 0 {
+			route.RateLimitQPS = rl.QPS
+		}
+		if r.Retry.Count > 0 {
+			route.RetryCount = r.Retry.Count
+			route.RetryConditions = slices.Clone(r.Retry.Conditions)
+		}
+		if cb := r.CircuitBreaker; cb != nil && cb.Enabled {
+			route.CircuitBreakerEnabled = true
+			route.CircuitBreakerThreshold = cb.Threshold
+			if route.CircuitBreakerThreshold <= 0 {
+				route.CircuitBreakerThreshold = 5
+			}
+			timeout := cb.Timeout
+			if timeout <= 0 {
+				timeout = 30 * 1e9
+			}
+			route.CircuitBreakerTimeout = timeout.String()
 		}
 		result = append(result, route)
 	}
