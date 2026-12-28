@@ -56,15 +56,19 @@ flowchart LR
     Recovery --> HopByHop["SanitizeHopByHop"]
     HopByHop --> CORS["CORS (Vary: Origin)"]
     CORS --> GlobalIP["Global IPFilter"]
-    GlobalIP --> Match["Router (Segment Boundary)"]
+    GlobalIP --> Match["Router (Prefix + Host + Method)"]
     Match --> MaxBody["MaxBytesReader (10 MiB default)"]
     MaxBody --> RouteIP["Route IPFilter"]
-    RouteIP --> RateLimit["Sharded RateLimit (Capped Map)"]
-    RateLimit --> Auth["Auth (Strip Claims Headers -> Verify)"]
-    Auth --> Sign["RequestSign (Canonical HMAC)"]
-    Sign --> Rewrite["Header Rewrite"]
-    Rewrite --> Canary["Canary + Service Controls"]
-    Canary --> LB["Load Balancer (Per-Service WRR / LeastConn / IPHash)"]
+    RouteIP --> Bulkhead["Concurrency Bulkhead"]
+    Bulkhead --> RateLimit["RateLimit (IP / Header)"]
+    RateLimit --> Auth["Auth (HMAC / RS / ES / EdDSA + JWKS)"]
+    Auth --> ClaimRL["RateLimit (Claim, optional)"]
+    ClaimRL --> Sign["RequestSign (Canonical HMAC)"]
+    Sign --> Gzip["Gzip Compression"]
+    Gzip --> Cache["LRU GET Response Cache (singleflight)"]
+    Cache --> Rewrite["Path Regex & Req/Resp Header Rewrite"]
+    Rewrite --> Canary["Canary + Service Controls + SlowStart"]
+    Canary --> LB["Load Balancer + Async Traffic Mirror"]
     LB --> Dispatch{"Protocol"}
     Dispatch -->|"http"| HTTP["HTTPProxy (Rewrite + Pool + Retry + CB)"]
     Dispatch -->|"sse"| SSE["SSEProxy (Flush + Keepalive + Deadlines)"]
@@ -98,7 +102,10 @@ flowchart LR
 
 - **专用连接池**：`HTTPProxy` 使用独立 `http.Transport`（`MaxIdleConns: 1024`, `MaxIdleConnsPerHost: 128`, `ForceAttemptHTTP2: true`），彻底避免 `http.DefaultTransport` 每主机 2 个空闲连接的吞吐瓶颈。
 - **幂等重试与实例切换**：配置 `route.retry` 时，对幂等请求（`GET`/`HEAD`/`OPTIONS`，以及 1 MiB 以内可缓冲请求体的 `PUT`）在命中 `5xx`/`timeout`/`connect_error` 时自动排空响应体并切换备用健康实例重试。
-- **实例级熔断器**：配置 `route.circuit_breaker` 时，按 `(service, instanceID)` 维护 Closed → Open → HalfOpen 状态机，熔断打开时自动尝试故障转移至其他健康实例，并将状态变化精确上报至 `gateway_circuit_breaker_state` 指标。
+- **实例级熔断器**：配置 `route.circuit_breaker` 时，按 `(service, instanceID)` 维护 Closed → Open → HalfOpen 状态机，熔断打开时自动尝试故障转移至其他健康实例，并将状态变化精确上报至 `gateway_circuit_breaker_state` 指标及 `/routes/status` 管理端点。
+- **慢启动预热（Slow Start）**：配置 `route.slow_start` 后，根据新上线实例的 `RegisteredAt` 在预热窗口内将有效权重从 `10%` 线性爬坡至 `100%`（未显式指定权重策略时自动启用平滑加权轮询）。
+- **异步旁路流量镜像（Traffic Mirroring）**：配置 `route.mirror` 后按比例异步采样复制请求至影子服务，使用独立超时、有界请求体缓冲与并发信号量（满载自动丢弃），绝不阻塞或污染主链路。
+- **响应压缩与热点缓存**：支持路由级 Gzip 压缩（`sync.Pool` 复用 Writer，自动跳过 SSE/WS/小响应/媒体流）以及基于有界 LRU + `singleflight` 的匿名 GET 响应缓存（严格遵循 `Cache-Control` 与 `Authorization`/`Cookie` 绕过语义）。
 - **优雅关闭**：`Server` 将可取消的 `BaseContext` 绑定至 `http.Server`：收到 `SIGTERM`/`SIGINT` 后先将 `/readyz` 置为 `503`，取消 `BaseContext` 通知活跃 SSE 流有序退出，调用 `WebSocketProxy.Shutdown` 发送 `CloseGoingAway` 帧并等待 `relay` 协程结束，最后排空所有在途 HTTP 请求并刷出 OTel 遥测数据。
 
 ---
@@ -107,4 +114,4 @@ flowchart LR
 
 - 嵌入独立构建的 React SPA（`internal/admin/web`），提供 `/healthz` 探针、CSP/Referrer-Policy/CrossOriginProtection 安全响应头。
 - 管理员账号文件支持明文 `password` 或预生成的 bcrypt `password_hash`，登录与 BasicAuth 均在进入 bcrypt 信号量前按客户端 IP 限流防暴破与 DoS。
-- 发布/回滚采用 etcd 事务（CAS `ModRevision`）防并发覆盖，并在提交后自动裁剪超过保留上限（默认 100 条）的历史记录与快照。
+- 发布/回滚采用 etcd 事务（CAS `ModRevision`）防并发覆盖，并在提交后自动裁剪超过保留上限（默认 100 条）的历史记录与快照；支持通过 `-webhook-url` / `GATEWAY_ADMIN_WEBHOOK_URL` 异步推送变更审计 Webhook 事件，并提供脱敏 YAML 导出（`GET /api/config/export`）与导入差异预览（`POST /api/config/import/preview`）。

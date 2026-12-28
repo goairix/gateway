@@ -94,10 +94,22 @@ auth_schemes:
     type: "jwt"
     jwt:
       secret: "REPLACE_ME_IN_PRODUCTION" # 生产部署请通过配置中心或密钥管理替换
-      algorithms: ["HS256"]          # 允许的签名算法: HS256 / HS384 / HS512
+      algorithms: ["HS256"]          # 支持 HS256/384/512, RS256/384/512, ES256/384/512, EdDSA
       header: "Authorization"        # 携带 token 的请求头
+      # issuer: "https://auth.example.com"   # 可选：强校验 iss
+      # audience: "api-gateway"              # 可选：强校验 aud
       claims_to_headers:             # 将校验后的 JWT claims 映射到上游请求头（入站同名头会被自动清除）
         user_id: "X-User-Id"
+  # oidc_jwks:                       # 可选：非对称 JWT + 远程 JWKS 自动轮换缓存
+  #   type: "jwt"
+  #   jwt:
+  #     algorithms: ["RS256", "ES256", "EdDSA"]
+  #     jwks_url: "https://idp.example.com/.well-known/jwks.json"
+  #     jwks_cache_ttl: 5m
+  #     issuer: "https://idp.example.com"
+  #     audience: "gateway"
+  #     claims_to_headers:
+  #       sub: "X-User-Id"
   # partner_api:
   #   type: "api_key"
   #   api_key:
@@ -140,10 +152,18 @@ discovery:
 routes:
   - name: "user-service"             # 路由名称
     prefix: "/api/v1/users"          # 匹配的 URL 前缀（严格按路径段边界匹配）
+    # hosts: ["api.example.com", "*.tenant.example.com"] # 可选：Host 精确/通配符匹配
+    # methods: ["GET", "POST"]       # 可选：HTTP Method 限定
     service: "user-service"          # 对应的后端服务名
     type: "http"                     # 协议类型: http / sse / websocket
     timeout: 5s                      # 请求超时时间
     load_balancer: "round_robin"     # 负载均衡策略: round_robin, random, weighted, ip_hash, least_conn
+    # slow_start: 60s                # 可选：新注册实例线性权重预热（10% -> 100%）
+    # mirror:                        # 可选：异步旁路流量镜像（不影响主链路）
+    #   service: "user-shadow"
+    #   ratio: 0.1                   # 采样比例 (0, 1]
+    #   timeout: 3s
+    #   max_concurrent: 64
     # retry:                         # 可选：幂等请求失败自动切换实例重试
     #   count: 2
     #   conditions: ["5xx", "timeout"]
@@ -152,6 +172,27 @@ routes:
     #   threshold: 5
     #   timeout: 30s
     middleware:                       # 路由级中间件
+      # concurrency:                 # 可选：路由级并发隔离（Bulkhead，超出返回 503）
+      #   enabled: true
+      #   max_concurrent: 200
+      # rate_limit:                  # 可选：多维度限流（ip / header / claim）
+      #   enabled: true
+      #   qps: 100
+      #   key_by: "header"           # ip（默认）| header | claim
+      #   key_name: "X-Tenant-ID"    # key_by 为 header/claim 时必填
+      # compression:                 # 可选：Gzip 响应压缩（自动跳过 SSE/WS/小包/已压缩）
+      #   enabled: true
+      #   min_length: 1024
+      # cache:                       # 可选：热点 GET 有界 LRU + singleflight 缓存
+      #   enabled: true
+      #   ttl: 30s
+      #   max_entries: 1024
+      # rewrite:                     # 可选：请求头/路径正则/响应头重写
+      #   path_regex: "^/api/v1/users/(\\d+)$"
+      #   path_replacement: "/v2/users/$1"
+      #   add_response_headers:
+      #     X-Gateway: "goairix"
+      #   remove_response_headers: ["Server", "X-Powered-By"]
       auth:
         scheme: "app_user"           # 引用 auth_schemes 中定义的认证方案
         mode: "required"             # 默认鉴权模式: required / optional / none

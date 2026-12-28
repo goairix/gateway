@@ -221,9 +221,64 @@ k8sReg, err := k8s.NewRegistry(
 
 ---
 
-## 4. 认证与请求签名对接
+## 4. 认证、流量治理与请求签名对接
 
-### 4.1 API Key 认证
+### 4.1 非对称 JWT（RS256/ES256/EdDSA）与 JWKS 自动轮换
+```yaml
+auth_schemes:
+  oidc_sso:
+    type: "jwt"
+    jwt:
+      algorithms: ["RS256", "ES256", "EdDSA"]
+      jwks_url: "https://idp.example.com/.well-known/jwks.json" # 也支持 public_key_pem / public_key_file
+      jwks_cache_ttl: 5m
+      issuer: "https://idp.example.com"
+      audience: "api-gateway"
+      claims_to_headers:
+        sub: "X-User-Id"
+        tenant_id: "X-Tenant-ID"
+```
+网关内置纯标准库 JWKS 解析器与 `singleflight` 缓存，遇到未知 `kid` 时自动触发限频刷新以平滑衔接上游密钥轮换，并在远端短时不可用时回退使用既有缓存公钥。
+
+### 4.2 路由级高级流量治理配置
+```yaml
+routes:
+  - name: "catalog-public"
+    prefix: "/api/catalog"
+    hosts: ["shop.example.com", "*.shop.example.com"]
+    methods: ["GET"]
+    service: "catalog-service"
+    slow_start: 60s
+    mirror:
+      service: "catalog-shadow"
+      ratio: 0.1
+      timeout: 3s
+      max_concurrent: 32
+    middleware:
+      concurrency:
+        enabled: true
+        max_concurrent: 200
+      rate_limit:
+        enabled: true
+        qps: 100
+        key_by: "header"            # ip | header | claim（claim 模式在认证后执行）
+        key_name: "X-Tenant-ID"
+      compression:
+        enabled: true
+        min_length: 1024
+      cache:
+        enabled: true
+        ttl: 30s
+        max_entries: 1024
+      rewrite:
+        path_regex: '^/api/catalog/v1/(.+)$'
+        path_replacement: '/v2/$1'
+        add_response_headers:
+          X-Served-By: "goairix-gateway"
+        remove_response_headers: ["Server", "X-Powered-By"]
+```
+
+### 4.3 API Key 认证
 ```yaml
 auth_schemes:
   partner_api:

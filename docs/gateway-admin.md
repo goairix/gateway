@@ -23,6 +23,19 @@ go build -o gateway-admin ./cmd/gateway-admin
 
 Docker Compose 通过 `-nodes=gateway=http://gateway:9101` 查询单个网关。Kubernetes 通过 `-nodes-dns=gateway-nodes:9101` 解析无头 Service，在每次采集时逐个查询各副本。
 
+### 变更事件 Webhook 通知
+
+可通过 `-webhook-url` 参数或环境变量 `GATEWAY_ADMIN_WEBHOOK_URL` 配置 Webhook 接收端（如飞书/钉钉/Slack 机器人或内部审计系统）。在 etcd 环境下完成发布、回滚或服务控制变更后，管理端将异步（3 秒超时、有界并发队列，不阻塞操作响应）向目标地址 POST JSON 事件载荷（包含 `event`、`environment`、`actor`、`target`、`reason`、`changes`、`time`）。
+
+### 配置导出与导入差异预览
+
+- **导出 YAML（`GET /api/config/export`）**：在「路由管理」点击「导出 YAML」可一键下载脱敏后的 `routes` 与 `service_controls` 配置（不包含任何全局密钥或认证凭据），便于跨环境迁移与备份。
+- **导入校验与差异预览（`POST /api/config/import/preview`）**：点击「导入 YAML 预览」上传或粘贴待导入 YAML，管理端将继承当前环境的认证方案与策略规则做完整合法性校验，并展示相对当前配置的新增、修改、删除路由及服务控制差异。
+
+### 实例级熔断器实时状态
+
+各网关节点的 `/routes/status` 端点会实时上报已初始化的实例级熔断器状态（`CLOSED` / `HALF-OPEN` / `OPEN` 及当前失败计数/阈值）。管理员可在「节点状态 → 熔断器状态」与「服务管理 → 各节点发现的实例」中直接排查熔断节点。
+
 ## 管理员配置与登录
 
 管理端启动时读取一个 JSON 文件，使用其中的唯一账号登录。默认路径是网关引导配置旁的 `gateway-admin-account.json`，也可传入 `-account-file /run/secrets/gateway-admin/account.json`。文件结构如下，请将密码占位符替换为实际随机密码，并限制文件的读取权限。
