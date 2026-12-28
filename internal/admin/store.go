@@ -434,7 +434,7 @@ func privateChanges(before, after any) []string {
 	b, _ := after.(map[string]any)
 	a, b = maps.Clone(a), maps.Clone(b)
 	var changed []string
-	for _, key := range []string{"name", "prefix", "service", "timeout", "type", "strip_prefix", "retry", "load_balancer", "middleware", "canary", "websocket", "sse", "max_request_body_size"} {
+	for _, key := range []string{"name", "prefix", "service", "timeout", "type", "strip_prefix", "retry", "circuit_breaker", "upstream_tls", "load_balancer", "middleware", "canary", "websocket", "sse", "max_request_body_size"} {
 		ak, hasA := field(a, key)
 		bk, hasB := field(b, key)
 		switch key {

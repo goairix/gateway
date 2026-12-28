@@ -35,14 +35,7 @@ func init() {
 }
 
 // Config 描述 Kubernetes EndpointSlice 服务发现配置。
-type Config struct {
-	Namespace     string        `mapstructure:"namespace"`      // 为空时监听全部命名空间（支持 service 或 service.namespace 查询）
-	Kubeconfig    string        `mapstructure:"kubeconfig"`     // 为空时自动使用 InClusterConfig
-	PortName      string        `mapstructure:"port_name"`      // 可选：仅选择指定端口名（如 "http"）
-	LabelSelector string        `mapstructure:"label_selector"` // 可选：过滤 EndpointSlice 标签
-	ResyncPeriod  time.Duration `mapstructure:"resync_period"`  // Informer Resync 间隔，默认 5m
-	Timeout       time.Duration `mapstructure:"timeout"`        // 首次缓存同步超时，默认 10s
-}
+type Config = discovery.K8sConfig
 
 // Discovery 基于 Kubernetes EndpointSlice Informer 的实时服务发现实现。
 type Discovery struct {

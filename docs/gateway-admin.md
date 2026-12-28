@@ -31,6 +31,12 @@ Docker Compose 通过 `-nodes=gateway=http://gateway:9101` 查询单个网关。
 {"username":"operator","password":"<替换为随机密码>"}
 ```
 
+生产环境推荐使用预生成的 bcrypt 哈希（`password_hash`）替代明文 `password`，避免明文密码进入 Kubernetes Secret：
+
+```json
+{"username":"operator","password_hash":"$2a$10$<bcrypt-hash>"}
+```
+
 从旧版升级时需提供新文件；旧账号库不会自动迁移，原管理员密码环境变量也不再参与登录。管理员可在 etcd 环境执行全部运维操作，静态路由仍为只读。页面右上角显示用户名和退出入口。会话有效期为 8 小时，保存在管理端进程内。已有脚本可以继续显式发送 HTTP Basic 凭据。通过 HTTPS 反向代理访问时启用 `-secure-cookie`。
 
 ### Kubernetes Secret 挂载
@@ -84,7 +90,7 @@ metrics:
 
 确认操作前，预览列出引用该服务的主路由和灰度路由，并根据每台节点最近上报的实例、已应用策略和本次目标策略计算当前及变更后的可选实例数。最后一个可选实例即将摘流时，页面会标出对应节点。节点不可达或缺少发现数据时，数量显示未知。
 
-这些操作通过配置中心的 `service_controls` 发布。发现源可以是静态清单或 etcd 注册表，网关保留原有注册记录和租约。配置中心为静态模式时，路由及服务操作均只读。
+这些操作通过配置中心的 `service_controls` 发布。发现源可以是静态清单或任意动态注册中心（`etcd`、`consul`、`nacos`、`k8s`），网关保留原有注册记录和租约。配置中心为静态模式时，路由及服务操作均只读。
 
 ## 路由试算
 

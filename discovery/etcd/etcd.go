@@ -26,14 +26,7 @@ func init() {
 }
 
 // Config 描述 etcd 服务发现配置。
-type Config struct {
-	Endpoints []string             `mapstructure:"endpoints"`
-	Prefix    string               `mapstructure:"prefix"`
-	Timeout   time.Duration        `mapstructure:"timeout"`
-	Username  string               `mapstructure:"username"`
-	Password  string               `mapstructure:"password"`
-	TLS       *discovery.TLSConfig `mapstructure:"tls,omitempty"`
-}
+type Config = discovery.EtcdConfig
 
 // Discovery 保存 etcd HTTP 实例清单及转发使用的可用实例快照。
 type Discovery struct {

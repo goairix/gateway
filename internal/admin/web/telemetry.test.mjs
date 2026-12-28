@@ -232,3 +232,35 @@ test('static and etcd reports for one service merge by address and stable select
     ],
   )
 })
+
+test('consul, nacos, and k8s sources resolve control IDs and exclude draining instances from selectable count', async () => {
+  const { reportedControlID, serviceImpact } = await import('./telemetry.js')
+  assert.equal(reportedControlID({ id: 'pod-1' }, 'k8s'), 'pod-1')
+  assert.equal(reportedControlID({ id: 'c-1' }, 'consul'), 'c-1')
+  assert.equal(reportedControlID({ id: 'n-1' }, 'nacos'), 'n-1')
+  assert.equal(reportedControlID({ id: 's-1' }, 'static'), '')
+
+  const nodes = [
+    {
+      name: 'gw-1',
+      service_controls: [],
+      discovery: {
+        source: 'k8s',
+        available: true,
+        services: [
+          {
+            name: 'orders',
+            instances: [
+              { id: 'pod-1', control_id: 'pod-1', host: '10.0.0.1', port: 8080, status: 'up' },
+              { id: 'pod-2', control_id: 'pod-2', host: '10.0.0.2', port: 8080, status: 'draining' },
+            ],
+          },
+        ],
+      },
+    },
+  ]
+  const [svc] = serviceInventory([], nodes).services
+  assert.deepEqual([...svc.sources], ['k8s'])
+  const [impact] = serviceImpact(nodes, [], { operation: 'instance_offline', instance_id: 'pod-1', service: 'orders' })
+  assert.deepEqual([impact.before, impact.after], [1, 0])
+})

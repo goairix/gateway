@@ -6,13 +6,21 @@ function routeLabels(routes, service) {
   return routes.map((r) => r.name + '（' + routeRole(r, service) + '）').join('、') || '无'
 }
 
+const DISCOVERY_SOURCES = {
+  static: '静态配置',
+  etcd: 'etcd 注册中心',
+  consul: 'Consul 注册中心',
+  nacos: 'Nacos 注册中心',
+  k8s: 'Kubernetes',
+}
+
 function source(s) {
-  return s === 'static' ? '静态配置' : s === 'etcd' ? 'etcd 注册中心' : '未知来源'
+  return DISCOVERY_SOURCES[s] || s || '未知来源'
 }
 function registry(report) {
   if (report.source === 'static') return '已配置'
   return (
-    { up: '已注册 · 上线', down: '已注册 · 下线' }[report.instance.status] ||
+    { up: '已注册 · 上线', draining: '已注册 · 排空中', down: '已注册 · 下线' }[report.instance.status] ||
     report.instance.status ||
     '状态未知'
   )
@@ -53,7 +61,11 @@ export default function Services({ inventory, nodes, canWrite, create, control, 
             label="发现来源"
             value={filter}
             set={setFilter}
-            options={{ '': '全部', static: '静态配置', etcd: 'etcd 注册中心', referenced: '仅路由引用' }}
+            options={{
+              '': '全部',
+              ...DISCOVERY_SOURCES,
+              referenced: '仅路由引用',
+            }}
           />
         </div>
         {filtered.length ? (

@@ -28,20 +28,7 @@ func init() {
 }
 
 // Config 描述 Consul 服务发现配置。
-type Config struct {
-	Address         string               `mapstructure:"address"`
-	Scheme          string               `mapstructure:"scheme"`
-	Token           string               `mapstructure:"token"`
-	Datacenter      string               `mapstructure:"datacenter"`
-	Namespace       string               `mapstructure:"namespace"`
-	Tag             string               `mapstructure:"tag"`
-	Services        []string             `mapstructure:"services"`         // 可选：显式限制订阅的服务列表；为空则自动发现全部非 consul 服务
-	PassingOnly     *bool                `mapstructure:"passing_only"`     // 默认 true，仅将健康检查通过的实例标记为 StatusUp
-	WaitTime        time.Duration        `mapstructure:"wait_time"`        // Blocking query 长轮询等待时长，默认 30s
-	RefreshInterval time.Duration        `mapstructure:"refresh_interval"` // 周期刷新间隔，默认 5s
-	Timeout         time.Duration        `mapstructure:"timeout"`          // 单次 API 超时，默认 5s
-	TLS             *discovery.TLSConfig `mapstructure:"tls,omitempty"`
-}
+type Config = discovery.ConsulConfig
 
 // Discovery 基于 Consul Catalog + Health API 的服务发现实现。
 type Discovery struct {

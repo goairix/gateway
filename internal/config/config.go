@@ -5,10 +5,6 @@ import (
 	"time"
 
 	"github.com/goairix/gateway/discovery"
-	discoveryconsul "github.com/goairix/gateway/discovery/consul"
-	discoveryetcd "github.com/goairix/gateway/discovery/etcd"
-	discoveryk8s "github.com/goairix/gateway/discovery/k8s"
-	discoverynacos "github.com/goairix/gateway/discovery/nacos"
 	etcdsource "github.com/goairix/config/source/etcd"
 )
 
@@ -353,13 +349,13 @@ type StaticDiscoveryConfig = discovery.StaticConfig
 type StaticInstanceConfig = discovery.StaticInstance
 
 // EtcdConfig etcd服务发现配置
-type EtcdConfig = discoveryetcd.Config
+type EtcdConfig = discovery.EtcdConfig
 
 // ConsulConfig consul服务发现配置
-type ConsulConfig = discoveryconsul.Config
+type ConsulConfig = discovery.ConsulConfig
 
 // NacosConfig nacos服务发现配置
-type NacosConfig = discoverynacos.Config
+type NacosConfig = discovery.NacosConfig
 
 // K8sConfig kubernetes服务发现配置
-type K8sConfig = discoveryk8s.Config
+type K8sConfig = discovery.K8sConfig

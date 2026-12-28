@@ -35,22 +35,7 @@ func init() {
 }
 
 // Config 描述 Nacos 服务发现配置（兼容 Nacos v2 / v3 gRPC 协议）。
-type Config struct {
-	Addresses       []string      `mapstructure:"addresses"`        // 例如 ["127.0.0.1:8848"]
-	NamespaceID     string        `mapstructure:"namespace_id"`     // 命名空间 ID，默认 public（空串）
-	GroupName       string        `mapstructure:"group_name"`       // 分组名，默认 DEFAULT_GROUP
-	Clusters        []string      `mapstructure:"clusters"`         // 可选集群筛选
-	Services        []string      `mapstructure:"services"`         // 可选显式订阅的服务列表；为空时自动扫描分组内全部服务
-	Username        string        `mapstructure:"username"`
-	Password        string        `mapstructure:"password"`
-	AccessKey       string        `mapstructure:"access_key"`
-	SecretKey       string        `mapstructure:"secret_key"`
-	Timeout         time.Duration `mapstructure:"timeout"`          // 单次 RPC 超时，默认 5s
-	RefreshInterval time.Duration `mapstructure:"refresh_interval"` // 服务目录刷新间隔，默认 10s
-	LogLevel        string        `mapstructure:"log_level"`        // 默认 warn
-	LogDir          string        `mapstructure:"log_dir"`          // 默认 os.TempDir()/gateway-nacos/log
-	CacheDir        string        `mapstructure:"cache_dir"`        // 默认 os.TempDir()/gateway-nacos/cache
-}
+type Config = discovery.NacosConfig
 
 // Discovery 基于 Nacos NamingClient 的服务发现实现（实时 Subscribe 推送 + 服务列表自动刷新）。
 type Discovery struct {

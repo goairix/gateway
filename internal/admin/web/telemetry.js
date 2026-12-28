@@ -106,7 +106,7 @@ export function routeRole(route, service) {
 }
 
 export function reportedControlID(instance, source) {
-  return instance.control_id || (source === 'etcd' ? instance.id : '')
+  return instance.control_id || (source && source !== 'static' ? instance.id : '')
 }
 
 function selectableCount(instances, policy) {
