@@ -1,19 +1,27 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"sync"
+	"time"
 
 	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/config"
 	"github.com/goairix/gateway/internal/router"
 )
 
-const copyBufferSize = 32 * 1024
+const (
+	copyBufferSize    = 32 * 1024
+	maxRetryBodyBytes = 1 << 20 // 允许自动重放 PUT 请求体的最大字节数（1 MiB）
+)
 
 type copyBufferPool struct{ pool sync.Pool }
 
@@ -23,24 +31,165 @@ func (p *copyBufferPool) Get() []byte { return p.pool.Get().(*[copyBufferSize]by
 
 func (p *copyBufferPool) Put(buf []byte) { p.pool.Put((*[copyBufferSize]byte)(buf)) }
 
-// HTTPProxy HTTP 反向代理
-type HTTPProxy struct{}
+// defaultHTTPTransport 为 HTTP 反向代理提供高性能连接池，避免 http.DefaultTransport
+// 默认 MaxIdleConnsPerHost=2 在高并发下造成大量短连接和 TIME_WAIT 耗尽。
+var defaultHTTPTransport = &http.Transport{
+	Proxy: http.ProxyFromEnvironment,
+	DialContext: (&net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext,
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          1024,
+	MaxIdleConnsPerHost:   128,
+	MaxConnsPerHost:       0,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   5 * time.Second,
+	ExpectContinueTimeout: 1 * time.Second,
+}
+
+// InstanceSelector 按需选择下一个可用后端实例（用于重试切换实例与熔断绕开故障节点）。
+type InstanceSelector func(excludeIDs map[string]struct{}) (*discovery.ServiceInstance, func(), error)
+
+// HTTPProxy HTTP 反向代理（基于 ReverseProxy.Rewrite 防 X-Forwarded-* 伪造，支持专用连接池、重试与熔断）。
+type HTTPProxy struct {
+	transport *http.Transport
+	breakers  *BreakerPool
+
+	tlsMu         sync.RWMutex
+	tlsTransports map[discovery.TLSConfig]*http.Transport
+}
 
 // NewHTTPProxy 创建 HTTP 反向代理实例
 func NewHTTPProxy() *HTTPProxy {
-	return &HTTPProxy{}
+	return &HTTPProxy{
+		transport:     defaultHTTPTransport,
+		breakers:      NewBreakerPool(),
+		tlsTransports: make(map[discovery.TLSConfig]*http.Transport),
+	}
 }
 
-// Forward 将请求转发到后端服务实例
+func (p *HTTPProxy) transportFor(tlsCfg *discovery.TLSConfig) (*http.Transport, string, error) {
+	if tlsCfg == nil || (!tlsCfg.Enabled && tlsCfg.CAFile == "" && tlsCfg.CertFile == "" && tlsCfg.KeyFile == "" && tlsCfg.ServerName == "" && !tlsCfg.InsecureSkipVerify) {
+		return p.transport, "http", nil
+	}
+	key := *tlsCfg
+	p.tlsMu.RLock()
+	tr := p.tlsTransports[key]
+	p.tlsMu.RUnlock()
+	if tr != nil {
+		return tr, "https", nil
+	}
+	built, err := tlsCfg.BuildTLSConfig()
+	if err != nil {
+		return nil, "", err
+	}
+	p.tlsMu.Lock()
+	defer p.tlsMu.Unlock()
+	if tr = p.tlsTransports[key]; tr != nil {
+		return tr, "https", nil
+	}
+	tr = p.transport.Clone()
+	tr.TLSClientConfig = built
+	p.tlsTransports[key] = tr
+	return tr, "https", nil
+}
+
+// Forward 将单个请求转发到指定后端服务实例。
 func (p *HTTPProxy) Forward(w http.ResponseWriter, r *http.Request, instance *discovery.ServiceInstance, stripPrefix bool, prefix string) {
+	p.forward(w, r, nil, instance, stripPrefix, prefix, nil)
+}
+
+func (p *HTTPProxy) forward(
+	w http.ResponseWriter,
+	r *http.Request,
+	route *config.RouteConfig,
+	instance *discovery.ServiceInstance,
+	stripPrefix bool,
+	prefix string,
+	selectNext InstanceSelector,
+) {
+	var upstreamTLS *discovery.TLSConfig
+	if route != nil {
+		upstreamTLS = route.UpstreamTLS
+	}
+	baseTransport, scheme, err := p.transportFor(upstreamTLS)
+	if err != nil {
+		slog.Error("构建上游 TLS 传输层失败", "error", err)
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	if instance.Metadata["scheme"] == "https" {
+		scheme = "https"
+	}
+
+	retryCount := 0
+	var retryConditions []string
+	var cbCfg *config.CircuitBreakerConfig
+	serviceName := instance.Name
+	if route != nil {
+		if route.Retry.Count > 0 && len(route.Retry.Conditions) > 0 && isIdempotent(r.Method) {
+			retryCount = route.Retry.Count
+			retryConditions = route.Retry.Conditions
+		}
+		if route.CircuitBreaker != nil && route.CircuitBreaker.Enabled {
+			cbCfg = route.CircuitBreaker
+		}
+		if serviceName == "" {
+			serviceName = route.Service
+		}
+	}
+
+	// 若开启重试且方法可能带请求体（如 PUT），小请求体提前缓冲以便安全重放；超大请求体则放弃重试防止 OOM。
+	var replayBody []byte
+	if retryCount > 0 && r.Body != nil && r.Body != http.NoBody && r.Method == http.MethodPut {
+		data, readErr := io.ReadAll(io.LimitReader(r.Body, maxRetryBodyBytes+1))
+		_ = r.Body.Close()
+		if readErr != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if int64(len(data)) <= maxRetryBodyBytes {
+			replayBody = data
+			r.Body = io.NopCloser(bytes.NewReader(replayBody))
+			r.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(replayBody)), nil
+			}
+		} else {
+			// 超过缓冲上限，拼回已读数据并禁用重试
+			r.Body = io.NopCloser(bytes.NewReader(data))
+			retryCount = 0
+		}
+	}
+
+	var rt http.RoundTripper = baseTransport
+	if retryCount > 0 || cbCfg != nil {
+		rt = &resilientRoundTripper{
+			base:            baseTransport,
+			scheme:          scheme,
+			service:         serviceName,
+			initial:         instance,
+			selectNext:      selectNext,
+			retryCount:      retryCount,
+			retryConditions: retryConditions,
+			cbCfg:           cbCfg,
+			breakers:        p.breakers,
+		}
+	}
+
 	target := &url.URL{
-		Scheme: "http",
+		Scheme: scheme,
 		Host:   instance.Addr(),
 	}
 
-	proxy := &httputil.ReverseProxy{
+	rp := &httputil.ReverseProxy{
+		Transport:  rt,
 		BufferPool: &proxyBuffers,
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
+			if errors.Is(err, ErrCircuitOpen) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			if errors.Is(req.Context().Err(), context.DeadlineExceeded) {
 				w.WriteHeader(http.StatusGatewayTimeout)
 				return
@@ -48,15 +197,156 @@ func (p *HTTPProxy) Forward(w http.ResponseWriter, r *http.Request, instance *di
 			slog.Error("HTTP 后端请求失败", "error", err)
 			w.WriteHeader(http.StatusBadGateway)
 		},
-		Director: func(req *http.Request) {
-			req.URL.Scheme = target.Scheme
-			req.URL.Host = target.Host
-			req.Host = target.Host
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.Host = target.Host
+			// 使用标准库 SetXForwarded 自动清理不可信客户端伪造的 X-Forwarded-* 并写入真实值。
+			pr.SetXForwarded()
 			if stripPrefix {
-				router.StripPathPrefix(req.URL, prefix)
+				router.StripPathPrefix(pr.Out.URL, prefix)
 			}
 		},
 	}
 
-	proxy.ServeHTTP(w, r)
+	rp.ServeHTTP(w, r)
+}
+
+// resilientRoundTripper 为 HTTP 反向代理透明提供按实例熔断保护与幂等请求自动重试。
+type resilientRoundTripper struct {
+	base            http.RoundTripper
+	scheme          string
+	service         string
+	initial         *discovery.ServiceInstance
+	selectNext      InstanceSelector
+	retryCount      int
+	retryConditions []string
+	cbCfg           *config.CircuitBreakerConfig
+	breakers        *BreakerPool
+}
+
+func (rt *resilientRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	maxAttempts := 1 + rt.retryCount
+	current := rt.initial
+	var release func()
+	tried := make(map[string]struct{}, maxAttempts)
+
+	var lastResp *http.Response
+	var lastErr error
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			if req.Context().Err() != nil {
+				break
+			}
+			// 若可重放请求体，为本次重试重置 Body。
+			if req.GetBody != nil {
+				bodyCopy, err := req.GetBody()
+				if err != nil {
+					break
+				}
+				req.Body = bodyCopy
+			}
+			// 尝试切换到尚未失败的实例；无其他实例时在当前实例重试。
+			if rt.selectNext != nil {
+				nextInst, nextRelease, err := rt.selectNext(tried)
+				if err == nil && nextInst != nil {
+					if release != nil {
+						release()
+					}
+					current = nextInst
+					release = nextRelease
+				}
+			}
+			backoff := time.Duration(attempt) * 20 * time.Millisecond
+			timer := time.NewTimer(backoff)
+			select {
+			case <-req.Context().Done():
+				timer.Stop()
+				if release != nil {
+					release()
+				}
+				return lastResp, lastErr
+			case <-timer.C:
+			}
+		}
+
+		tried[current.ID] = struct{}{}
+
+		var cb *CircuitBreaker
+		if rt.cbCfg != nil && rt.breakers != nil {
+			cb = rt.breakers.Get(rt.service, current.ID, rt.cbCfg.Threshold, rt.cbCfg.Timeout)
+			if err := cb.Allow(); err != nil {
+				lastErr = err
+				// 当前实例已熔断，若有其他可用实例则尝试切换；否则直接返回 ErrCircuitOpen。
+				if rt.selectNext != nil && attempt < maxAttempts-1 {
+					continue
+				}
+				if rt.selectNext != nil && maxAttempts == 1 {
+					// 未开启重试但开启熔断时，允许故障转移一次寻找健康实例。
+					if altInst, altRelease, selErr := rt.selectNext(tried); selErr == nil && altInst != nil {
+						altCB := rt.breakers.Get(rt.service, altInst.ID, rt.cbCfg.Threshold, rt.cbCfg.Timeout)
+						if altCB.Allow() == nil {
+							if release != nil {
+								release()
+							}
+							current = altInst
+							release = altRelease
+							cb = altCB
+						} else {
+							if altRelease != nil {
+								altRelease()
+							}
+							break
+						}
+					} else {
+						break
+					}
+				} else {
+					break
+				}
+			}
+		}
+
+		attemptReq := req.Clone(req.Context())
+		attemptReq.URL.Scheme = rt.scheme
+		if current.Metadata["scheme"] == "https" {
+			attemptReq.URL.Scheme = "https"
+		}
+		attemptReq.URL.Host = current.Addr()
+		attemptReq.Host = current.Addr()
+
+		resp, err := rt.base.RoundTrip(attemptReq)
+		statusCode := 0
+		if resp != nil {
+			statusCode = resp.StatusCode
+		}
+
+		if cb != nil {
+			if err != nil || statusCode >= 500 {
+				cb.RecordFailure()
+			} else {
+				cb.RecordSuccess()
+			}
+		}
+
+		if attempt < maxAttempts-1 && ShouldRetry(req.Method, statusCode, err, rt.retryConditions) && req.Context().Err() == nil {
+			if resp != nil && resp.Body != nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+			}
+			lastResp = nil
+			lastErr = err
+			continue
+		}
+
+		if release != nil {
+			release()
+		}
+		return resp, err
+	}
+
+	if release != nil {
+		release()
+	}
+	return lastResp, lastErr
 }

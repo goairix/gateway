@@ -3,7 +3,7 @@ package proxy
 import "net/http"
 
 // ShouldRetry 判断是否应该重试请求。
-// 非幂等方法（POST/PATCH/DELETE）默认不重试。
+// 仅幂等方法（GET/HEAD/OPTIONS/PUT）允许重试；非幂等方法（POST/PATCH/DELETE）不重试。
 func ShouldRetry(method string, statusCode int, err error, conditions []string) bool {
 	if !isIdempotent(method) {
 		return false
@@ -14,7 +14,7 @@ func ShouldRetry(method string, statusCode int, err error, conditions []string) 
 			if statusCode >= 500 && statusCode < 600 {
 				return true
 			}
-		case "timeout":
+		case "timeout", "connect_error":
 			if err != nil {
 				return true
 			}

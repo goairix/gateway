@@ -23,7 +23,9 @@ func TestRequestProtocol(t *testing.T) {
 		{"websocket_route_without_upgrade", "websocket", "", "", "http"},
 		{"upgrade_without_connection", "http", "", "websocket", "http"},
 		{"sse_upgrade_without_connection", "sse", "", "websocket", "sse"},
-		{"websocket", "http", "keep-alive, Upgrade", "websocket", "ws"},
+		{"http_route_rejects_ws_upgrade", "http", "keep-alive, Upgrade", "websocket", "http"},
+		{"sse_route_rejects_ws_upgrade", "sse", "keep-alive, Upgrade", "websocket", "sse"},
+		{"websocket", "websocket", "keep-alive, Upgrade", "websocket", "ws"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/test", nil)
@@ -103,7 +105,7 @@ func TestDispatcher_WebSocket(t *testing.T) {
 	host, port := parseHostPort(t, backend.URL)
 	instance := &discovery.ServiceInstance{Host: host, Port: port}
 
-	route := &config.RouteConfig{Type: "http"}
+	route := &config.RouteConfig{Type: "websocket"}
 
 	// 通过真实 HTTP 服务器测试 WebSocket 调度
 	d := NewDispatcher()
@@ -161,7 +163,7 @@ func TestDispatcher_WebSocket_MultiValueConnection(t *testing.T) {
 	host, port := parseHostPort(t, backend.URL)
 	instance := &discovery.ServiceInstance{Host: host, Port: port}
 
-	route := &config.RouteConfig{Type: "http"}
+	route := &config.RouteConfig{Type: "websocket"}
 
 	// 使用自定义 dialer 来注入多值 Connection 头（keep-alive, Upgrade）
 	d := NewDispatcher()

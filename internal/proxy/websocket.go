@@ -1,34 +1,40 @@
 package proxy
 
 import (
+	"context"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/goairix/gateway/internal/config"
 	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/config"
 	"github.com/goairix/gateway/internal/router"
 	"github.com/gorilla/websocket"
 )
 
-var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool { return true },
-}
+const defaultWSMaxMessageBytes int64 = 16 << 20 // 16 MiB 单消息上限，防止恶意大帧 OOM
 
-// WebSocketProxy WebSocket 透明代理，支持心跳检测和连接数限制
+// WebSocketProxy WebSocket 透明代理，支持来源校验（防 CSWSH）、心跳检测、连接数限制与优雅关闭。
 type WebSocketProxy struct {
-	mu       sync.Mutex
-	defaults config.WebSocketConfig
-	active   map[string]int
+	mu             sync.Mutex
+	defaults       config.WebSocketConfig
+	active         map[string]int
+	allowedOrigins []string
+	nextConnID     uint64
+	conns          map[uint64]func()
+	wg             sync.WaitGroup
 }
 
 // NewWebSocketProxy 创建 WebSocket 代理实例
 func NewWebSocketProxy() *WebSocketProxy {
-	return &WebSocketProxy{}
+	return &WebSocketProxy{
+		conns: make(map[uint64]func()),
+	}
 }
 
 // Configure 配置 WebSocket 代理参数（心跳间隔和最大连接数）
@@ -41,35 +47,129 @@ func (p *WebSocketProxy) Configure(cfg *config.WebSocketConfig) {
 	p.defaults = *cfg
 }
 
-// Forward 在客户端和后端之间建立 WebSocket 双向透传
-func (p *WebSocketProxy) Forward(w http.ResponseWriter, r *http.Request, instance *discovery.ServiceInstance) {
-	p.forward(w, r, instance, false, "", nil)
+// SetAllowedOrigins 配置允许建立 WebSocket 连接的 Origin 列表（与 CORS 配置保持一致）。
+// 未配置时默认仅允许同源或无 Origin（非浏览器客户端）连接，防止跨站 WebSocket 劫持（CSWSH）。
+func (p *WebSocketProxy) SetAllowedOrigins(origins []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.allowedOrigins = append([]string(nil), origins...)
 }
 
-func (p *WebSocketProxy) forward(w http.ResponseWriter, r *http.Request, instance *discovery.ServiceInstance, stripPrefix bool, prefix string, cfg *config.WebSocketConfig) {
+func (p *WebSocketProxy) checkOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	p.mu.Lock()
+	allowed := p.allowedOrigins
+	p.mu.Unlock()
+
+	for _, o := range allowed {
+		if o == "*" || strings.EqualFold(o, origin) {
+			return true
+		}
+	}
+	// 默认同源校验
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
+// Shutdown 优雅关闭所有活跃的 WebSocket 隧道连接并等待其退出。
+func (p *WebSocketProxy) Shutdown(ctx context.Context) error {
+	p.mu.Lock()
+	stops := make([]func(), 0, len(p.conns))
+	for _, stop := range p.conns {
+		stops = append(stops, stop)
+	}
+	p.mu.Unlock()
+	for _, stop := range stops {
+		stop()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		p.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Forward 在客户端和后端之间建立 WebSocket 双向透传
+func (p *WebSocketProxy) Forward(w http.ResponseWriter, r *http.Request, instance *discovery.ServiceInstance) {
+	p.forward(w, r, instance, false, "", nil, nil)
+}
+
+func (p *WebSocketProxy) forward(
+	w http.ResponseWriter,
+	r *http.Request,
+	instance *discovery.ServiceInstance,
+	stripPrefix bool,
+	prefix string,
+	cfg *config.WebSocketConfig,
+	upstreamTLS *discovery.TLSConfig,
+) {
 	heartbeat, admitted := p.acquire(prefix, cfg)
 	if !admitted {
 		http.Error(w, "连接数已达上限", http.StatusServiceUnavailable)
 		return
 	}
+	p.wg.Add(1)
+	defer p.wg.Done()
 	defer p.release(prefix)
 
-	// 升级客户端连接
+	upgrader := websocket.Upgrader{
+		CheckOrigin: p.checkOrigin,
+	}
+
 	clientConn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		slog.Error("WebSocket 升级失败", "error", err)
 		return
 	}
 	defer func() { _ = clientConn.Close() }()
+	clientConn.SetReadLimit(defaultWSMaxMessageBytes)
 
-	// 连接后端：保留原始查询串，并按需裁剪路径前缀
-	backendURL := url.URL{Scheme: "ws", Host: instance.Addr(), Path: r.URL.Path, RawPath: r.URL.RawPath, RawQuery: r.URL.RawQuery, ForceQuery: r.URL.ForceQuery}
+	scheme := "ws"
+	dialer := *websocket.DefaultDialer
+	dialer.HandshakeTimeout = 10 * time.Second
+	if upstreamTLS != nil && (upstreamTLS.Enabled || upstreamTLS.CAFile != "" || upstreamTLS.CertFile != "" || upstreamTLS.InsecureSkipVerify) {
+		tlsCfg, err := upstreamTLS.BuildTLSConfig()
+		if err != nil {
+			slog.Error("构建 WebSocket 上游 TLS 配置失败", "error", err)
+			_ = clientConn.WriteControl(websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "后端服务不可用"), time.Now().Add(time.Second))
+			return
+		}
+		dialer.TLSClientConfig = tlsCfg
+		scheme = "wss"
+	} else if instance.Metadata["scheme"] == "https" || instance.Metadata["scheme"] == "wss" {
+		scheme = "wss"
+	}
+
+	backendURL := url.URL{
+		Scheme:     scheme,
+		Host:       instance.Addr(),
+		Path:       r.URL.Path,
+		RawPath:    r.URL.RawPath,
+		RawQuery:   r.URL.RawQuery,
+		ForceQuery: r.URL.ForceQuery,
+	}
 	if stripPrefix {
 		router.StripPathPrefix(&backendURL, prefix)
 	}
 
-	// 透传客户端请求头（剔除 WebSocket 握手相关的逐跳头，由 Dialer 自行生成）
-	backendConn, resp, err := websocket.DefaultDialer.DialContext(r.Context(), backendURL.String(), filterWebSocketHeaders(r.Header))
+	backendConn, resp, err := dialer.DialContext(r.Context(), backendURL.String(), filterWebSocketHeaders(r))
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	if err != nil {
 		status := 0
 		if resp != nil {
@@ -84,12 +184,19 @@ func (p *WebSocketProxy) forward(w http.ResponseWriter, r *http.Request, instanc
 			websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "后端服务不可用"), time.Now().Add(time.Second))
 		return
 	}
+	backendConn.SetReadLimit(defaultWSMaxMessageBytes)
+
 	done := make(chan struct{})
 	stop := sync.OnceFunc(func() {
 		close(done)
+		_ = clientConn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseGoingAway, ""), time.Now().Add(200*time.Millisecond))
 		_ = clientConn.Close()
 		_ = backendConn.Close()
 	})
+	connID := p.trackConn(stop)
+	defer p.untrackConn(connID)
+
 	var workers sync.WaitGroup
 	if heartbeat > 0 {
 		pongWait := 2 * heartbeat
@@ -130,7 +237,24 @@ func (p *WebSocketProxy) forward(w http.ResponseWriter, r *http.Request, instanc
 	workers.Wait()
 }
 
-// 即使当前无限额，也要统计活跃连接，热更新后的限额才能覆盖已有连接。
+func (p *WebSocketProxy) trackConn(stop func()) uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.conns == nil {
+		p.conns = make(map[uint64]func())
+	}
+	p.nextConnID++
+	id := p.nextConnID
+	p.conns[id] = stop
+	return id
+}
+
+func (p *WebSocketProxy) untrackConn(id uint64) {
+	p.mu.Lock()
+	delete(p.conns, id)
+	p.mu.Unlock()
+}
+
 func (p *WebSocketProxy) acquire(prefix string, cfg *config.WebSocketConfig) (time.Duration, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -157,8 +281,9 @@ func (p *WebSocketProxy) release(prefix string) {
 }
 
 // filterWebSocketHeaders 复制客户端请求头用于后端握手，
-// 剔除由 Dialer 自行生成的 WebSocket 握手头和逐跳头，避免重复导致握手失败
-func filterWebSocketHeaders(src http.Header) http.Header {
+// 剔除逐跳头、WebSocket 握手头以及不可信客户端伪造的 X-Forwarded-* 头，并写入真实转发信息。
+func filterWebSocketHeaders(r *http.Request) http.Header {
+	src := r.Header
 	dst := src.Clone()
 	for _, value := range src.Values("Connection") {
 		for _, name := range strings.Split(value, ",") {
@@ -169,14 +294,28 @@ func filterWebSocketHeaders(src http.Header) http.Header {
 		"Connection", "Upgrade", "Keep-Alive", "Proxy-Connection", "Proxy-Authenticate",
 		"Proxy-Authorization", "TE", "Trailer", "Transfer-Encoding",
 		"Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Extensions", "Sec-WebSocket-Protocol",
+		"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto",
 	} {
 		dst.Del(name)
+	}
+	if clientIP, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && clientIP != "" {
+		dst.Set("X-Forwarded-For", clientIP)
+	}
+	if r.Host != "" {
+		dst.Set("X-Forwarded-Host", r.Host)
+	}
+	if r.TLS != nil {
+		dst.Set("X-Forwarded-Proto", "https")
+	} else {
+		dst.Set("X-Forwarded-Proto", "http")
 	}
 	return dst
 }
 
-// relay 在两个 WebSocket 连接之间转发消息
+// relay 在两个 WebSocket 连接之间转发消息，复用 proxyBuffers 避免每帧分配 32 KiB 缓冲区。
 func relay(src, dst *websocket.Conn) {
+	buf := proxyBuffers.Get()
+	defer proxyBuffers.Put(buf)
 	for {
 		messageType, reader, err := src.NextReader()
 		if err != nil {
@@ -188,7 +327,7 @@ func relay(src, dst *websocket.Conn) {
 		if err != nil {
 			return
 		}
-		if _, err = io.Copy(writer, reader); err != nil {
+		if _, err = io.CopyBuffer(writer, reader, buf); err != nil {
 			slog.Warn("WebSocket 消息转发失败", "error", err)
 			return
 		}

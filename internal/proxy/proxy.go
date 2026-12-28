@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/goairix/gateway/internal/config"
 	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/config"
 )
 
 // Dispatcher 代理调度器，根据协议类型分发请求到对应的代理
@@ -25,26 +25,48 @@ func NewDispatcher() *Dispatcher {
 	}
 }
 
-// Forward 根据请求类型分发到对应的代理处理
+// SetAllowedOrigins 配置 WebSocket 代理允许的 Origin 列表。
+func (d *Dispatcher) SetAllowedOrigins(origins []string) {
+	d.wsProxy.SetAllowedOrigins(origins)
+}
+
+// Shutdown 优雅关闭活跃的长连接代理隧道（如 WebSocket）。
+func (d *Dispatcher) Shutdown(ctx context.Context) error {
+	return d.wsProxy.Shutdown(ctx)
+}
+
+// Forward 根据请求类型分发到对应的代理处理（单实例模式）。
 func (d *Dispatcher) Forward(w http.ResponseWriter, r *http.Request, route *config.RouteConfig, instance *discovery.ServiceInstance) {
+	d.ForwardWithSelector(w, r, route, instance, nil)
+}
+
+// ForwardWithSelector 分发请求，并在 HTTP 重试或熔断触发时支持通过 selectNext 切换备用后端实例。
+func (d *Dispatcher) ForwardWithSelector(
+	w http.ResponseWriter,
+	r *http.Request,
+	route *config.RouteConfig,
+	instance *discovery.ServiceInstance,
+	selectNext InstanceSelector,
+) {
 	switch RequestProtocol(r, route.Type) {
 	case "ws":
-		d.wsProxy.forward(w, r, instance, route.StripPrefix, route.Prefix, route.WebSocket)
+		d.wsProxy.forward(w, r, instance, route.StripPrefix, route.Prefix, route.WebSocket, route.UpstreamTLS)
 	case "sse":
-		d.sseProxy.forward(w, r, instance, route.StripPrefix, route.Prefix, route.SSE)
+		d.sseProxy.forward(w, r, instance, route.StripPrefix, route.Prefix, route.SSE, route.UpstreamTLS)
 	default:
 		if route.Timeout > 0 {
 			ctx, cancel := context.WithTimeout(r.Context(), route.Timeout)
 			defer cancel()
 			r = r.WithContext(ctx)
 		}
-		d.httpProxy.Forward(w, r, instance, route.StripPrefix, route.Prefix)
+		d.httpProxy.forward(w, r, route, instance, route.StripPrefix, route.Prefix, selectNext)
 	}
 }
 
 // RequestProtocol 返回实际转发协议，供调度器和监控统一使用。
+// 仅当路由显式配置为 type: websocket 时才允许 WebSocket 升级，防止普通 HTTP/SSE 路由被协议混淆绕过超时限制。
 func RequestProtocol(r *http.Request, routeType string) string {
-	if isWebSocketRequest(r) {
+	if routeType == "websocket" && isWebSocketRequest(r) {
 		return "ws"
 	}
 	if routeType == "sse" {
@@ -54,11 +76,16 @@ func RequestProtocol(r *http.Request, routeType string) string {
 }
 
 // isWebSocketRequest 检查是否为 WebSocket 升级请求。
-// Connection 头可能包含多个逗号分隔的值（如 "keep-alive, Upgrade"），需要逐一检查。
+// 遍历所有 Connection 头字段，处理多头或多逗号分隔值。
 func isWebSocketRequest(r *http.Request) bool {
-	for _, v := range strings.Split(r.Header.Get("Connection"), ",") {
-		if strings.EqualFold(strings.TrimSpace(v), "upgrade") {
-			return strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
+		return false
+	}
+	for _, header := range r.Header.Values("Connection") {
+		for _, v := range strings.Split(header, ",") {
+			if strings.EqualFold(strings.TrimSpace(v), "upgrade") {
+				return true
+			}
 		}
 	}
 	return false

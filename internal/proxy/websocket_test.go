@@ -270,13 +270,18 @@ func TestWebSocketProxy_ForwardsQueryAndHeaders(t *testing.T) {
 }
 
 func TestFilterWebSocketHeaders(t *testing.T) {
-	src := http.Header{}
-	src.Add("Connection", "Upgrade, X-Local")
-	src.Add("X-Local", "hop")
-	src.Add("Authorization", "Bearer test")
-	dst := filterWebSocketHeaders(src)
-	if dst.Get("X-Local") != "" || dst.Get("Connection") != "" || dst.Get("Authorization") != "Bearer test" || src.Get("X-Local") != "hop" {
+	req := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	req.RemoteAddr = "203.0.113.10:5555"
+	req.Header.Add("Connection", "Upgrade, X-Local")
+	req.Header.Add("X-Local", "hop")
+	req.Header.Add("Authorization", "Bearer test")
+	req.Header.Add("X-Forwarded-For", "127.0.0.1")
+	dst := filterWebSocketHeaders(req)
+	if dst.Get("X-Local") != "" || dst.Get("Connection") != "" || dst.Get("Authorization") != "Bearer test" || req.Header.Get("X-Local") != "hop" {
 		t.Fatal("后端握手必须过滤逐跳请求头并保留原请求")
+	}
+	if dst.Get("X-Forwarded-For") != "203.0.113.10" {
+		t.Fatalf("spoofed XFF survived WS filter: got %q", dst.Get("X-Forwarded-For"))
 	}
 }
 
@@ -284,8 +289,9 @@ func TestDispatcherWebSocketDisconnect(t *testing.T) {
 	for _, disconnect := range []string{"client", "backend"} {
 		t.Run(disconnect, func(t *testing.T) {
 			accepted := make(chan *websocket.Conn, 1)
+			testUpgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				conn, err := upgrader.Upgrade(w, r, nil)
+				conn, err := testUpgrader.Upgrade(w, r, nil)
 				if err == nil {
 					accepted <- conn
 				}
@@ -295,7 +301,7 @@ func TestDispatcherWebSocketDisconnect(t *testing.T) {
 			instance := &discovery.ServiceInstance{Host: host, Port: port}
 			d := NewDispatcher()
 			done := make(chan struct{})
-			route := &config.RouteConfig{Prefix: "/ws", Timeout: time.Nanosecond, WebSocket: &config.WebSocketConfig{MaxConnections: 1}}
+			route := &config.RouteConfig{Type: "websocket", Prefix: "/ws", Timeout: time.Nanosecond, WebSocket: &config.WebSocketConfig{MaxConnections: 1}}
 			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				d.Forward(w, r, route, instance)
 				close(done)
@@ -365,7 +371,7 @@ func TestDispatcherWebSocketHeartbeatClosesSilentClient(t *testing.T) {
 	d := NewDispatcher()
 	done := make(chan struct{})
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		d.Forward(w, r, &config.RouteConfig{Prefix: "/ws", WebSocket: &config.WebSocketConfig{Heartbeat: 30 * time.Millisecond}}, instance)
+		d.Forward(w, r, &config.RouteConfig{Type: "websocket", Prefix: "/ws", WebSocket: &config.WebSocketConfig{Heartbeat: 30 * time.Millisecond}}, instance)
 		close(done)
 	}))
 	defer gateway.Close()

@@ -39,9 +39,10 @@ func (lc *LeastConn) DecrConn(id string) {
 func (lc *LeastConn) decrement(key instanceKey) {
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
-	lc.counters[key]--
-	if lc.counters[key] == 0 {
+	if cur := lc.counters[key]; cur <= 1 {
 		delete(lc.counters, key)
+	} else {
+		lc.counters[key] = cur - 1
 	}
 }
 
