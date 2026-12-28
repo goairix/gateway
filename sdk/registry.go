@@ -1,6 +1,15 @@
 package sdk
 
-import "context"
+import (
+	"context"
+	"time"
+)
+
+const (
+	StatusUp       = "up"       // 正常接收新流量
+	StatusDraining = "draining" // 排空中，网关与发现侧过滤该实例，不再路由新请求
+	StatusDown     = "down"     // 手动下线
+)
 
 // Registry 服务注册与发现接口
 type Registry interface {
@@ -18,16 +27,23 @@ type Registry interface {
 	Close() error
 }
 
+// StatusUpdater 可选扩展接口，支持在保留租约的前提下动态更新已注册实例状态。
+type StatusUpdater interface {
+	SetStatus(ctx context.Context, instance ServiceInstance, status string) error
+}
+
 // HealthChecker 健康检查函数，返回 nil 表示健康
 type HealthChecker func(ctx context.Context) error
 
 // ServiceInstance 服务实例
 type ServiceInstance struct {
-	Name     string            // 服务名称
-	ID       string            // 实例唯一标识，为空时自动生成 UUID
-	Host     string            // 主机地址
-	Port     int               // 端口
-	Weight   int               // 权重，默认 1
-	Version  string            // 服务版本号
-	Metadata map[string]string // 自定义元数据
+	Name         string            // 服务名称
+	ID           string            // 实例唯一标识，为空时自动生成 UUID
+	Host         string            // 主机地址
+	Port         int               // 端口
+	Weight       int               // 权重，默认 1
+	Version      string            // 服务版本号
+	Status       string            // 实例状态：up / draining / down，空值默认 "up"
+	RegisteredAt time.Time         // 首次注册时间（发现侧只读返回，供慢启动预热）
+	Metadata     map[string]string // 自定义元数据
 }

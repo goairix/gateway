@@ -23,14 +23,15 @@ func (b *testBackend) Subscribe(ctx context.Context, s registry.Scope) (registry
 func (*testBackend) Close() error { return nil }
 
 type subscription struct {
-	initial registry.Snapshot
-	updates chan registry.Snapshot
-	closed  chan struct{}
+	initial   registry.Snapshot
+	updates   chan registry.Snapshot
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 func (s *subscription) Initial() registry.Snapshot        { return s.initial }
 func (s *subscription) Updates() <-chan registry.Snapshot { return s.updates }
-func (s *subscription) Close()                            { close(s.closed) }
+func (s *subscription) Close()                            { s.closeOnce.Do(func() { close(s.closed) }) }
 
 func testRegistry(t *testing.T, b backend) *Registry {
 	t.Helper()
@@ -193,3 +194,116 @@ func awaitCondition(t *testing.T, f func() bool) {
 }
 
 var _ sdk.Registry = (*Registry)(nil)
+var _ sdk.StatusUpdater = (*Registry)(nil)
+
+func TestDiscoveryPropagatesStatusAndRegisteredAt(t *testing.T) {
+	scope := registry.Scope{Namespace: "/custom", Protocol: registry.HTTP, Name: "orders"}
+	regTime := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	upInst := registry.Instance{
+		Scope:        scope,
+		ID:           "up-1",
+		Address:      "10.0.0.1:8080",
+		Status:       sdk.StatusUp,
+		Weight:       3,
+		Version:      "v1",
+		RegisteredAt: regTime,
+	}
+	drainingInst := registry.Instance{
+		Scope:        scope,
+		ID:           "drain-1",
+		Address:      "10.0.0.2:8080",
+		Status:       sdk.StatusDraining,
+		Weight:       3,
+		Version:      "v1",
+		RegisteredAt: regTime,
+	}
+	r := testRegistry(t, &testBackend{subscribe: func(_ context.Context, _ registry.Scope) (registry.Subscription, error) {
+		return &subscription{
+			initial: registry.Snapshot{Instances: []registry.Instance{upInst, drainingInst}},
+			updates: make(chan registry.Snapshot),
+			closed:  make(chan struct{}),
+		}, nil
+	}})
+
+	set, err := r.GetInstances(t.Context(), "orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := set.All()
+	if len(all) != 1 {
+		t.Fatalf("GetInstances len = %d, want 1 (draining filtered out): %+v", len(all), all)
+	}
+	if all[0].ID != "up-1" || all[0].Status != sdk.StatusUp || !all[0].RegisteredAt.Equal(regTime) {
+		t.Fatalf("discovered instance = %+v, want status=%q registeredAt=%v", all[0], sdk.StatusUp, regTime)
+	}
+}
+
+func TestDiscoveryLoopResubscribesOnChannelCloseAndExitsCleanly(t *testing.T) {
+	scope := registry.Scope{Namespace: "/custom", Protocol: registry.HTTP, Name: "orders"}
+	firstSub := &subscription{
+		initial: registry.Snapshot{Instances: []registry.Instance{{
+			Scope: scope, ID: "inst-1", Address: "10.0.0.1:8001", Status: sdk.StatusUp, Weight: 1,
+		}}},
+		updates: make(chan registry.Snapshot, 1),
+		closed:  make(chan struct{}),
+	}
+	secondSub := &subscription{
+		initial: registry.Snapshot{Instances: []registry.Instance{{
+			Scope: scope, ID: "inst-1", Address: "10.0.0.1:8002", Status: sdk.StatusUp, Weight: 1,
+		}}},
+		updates: make(chan registry.Snapshot, 1),
+		closed:  make(chan struct{}),
+	}
+
+	var calls atomic.Int32
+	r := testRegistry(t, &testBackend{subscribe: func(_ context.Context, _ registry.Scope) (registry.Subscription, error) {
+		if calls.Add(1) == 1 {
+			return firstSub, nil
+		}
+		return secondSub, nil
+	}})
+	r.retryInitialBackoff = 15 * time.Millisecond
+	r.retryMaxBackoff = 60 * time.Millisecond
+
+	set, release, err := r.SubscribeInstances(t.Context(), "orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 首次推送一次更新后主动关闭 Updates 通道，验证自动关闭旧订阅并重建二次订阅。
+	firstSub.updates <- registry.Snapshot{Instances: []registry.Instance{{
+		Scope: scope, ID: "inst-1", Address: "10.0.0.1:8001", Status: sdk.StatusUp, Weight: 1, Version: "v1",
+	}}}
+	close(firstSub.updates)
+
+	select {
+	case <-firstSub.closed:
+	case <-time.After(time.Second):
+		t.Fatal("first subscription was not closed immediately after Updates channel closed")
+	}
+
+	awaitCondition(t, func() bool {
+		if calls.Load() < 2 {
+			return false
+		}
+		_, port, ok, _ := set.SelectEndpoint()
+		return ok && port == 8002
+	})
+
+	// 二次订阅继续接收后续更新。
+	secondSub.updates <- registry.Snapshot{Instances: []registry.Instance{{
+		Scope: scope, ID: "inst-1", Address: "10.0.0.1:8003", Status: sdk.StatusUp, Weight: 1, Version: "v2",
+	}}}
+	awaitCondition(t, func() bool {
+		_, port, ok, _ := set.SelectEndpoint()
+		return ok && port == 8003
+	})
+
+	// 释放订阅取消 ctx 后，二次订阅关闭且 discoveryLoop 干净退出。
+	release()
+	select {
+	case <-secondSub.closed:
+	case <-time.After(time.Second):
+		t.Fatal("second subscription was not closed on release")
+	}
+}

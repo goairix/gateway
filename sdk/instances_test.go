@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestInstanceSetSelect(t *testing.T) {
@@ -214,6 +215,28 @@ func TestInstanceSetSnapshotIsolation(t *testing.T) {
 	set.Apply(map[string]*ServiceInstance{"a": nil})
 	if set.state.Load() != nil {
 		t.Fatal("empty set retained its snapshot")
+	}
+}
+
+func TestInstanceSetStatusAndRegisteredAtUpdateWithoutResettingWeights(t *testing.T) {
+	t1 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(5 * time.Second)
+	set := NewInstanceSet([]ServiceInstance{
+		{ID: "a", Weight: 1, Status: StatusUp, RegisteredAt: t1},
+		{ID: "b", Weight: 3, Status: StatusUp, RegisteredAt: t1},
+	})
+	weightsBefore := set.snapshot().weights
+
+	set.Update([]ServiceInstance{
+		{ID: "a", Weight: 1, Status: StatusUp, RegisteredAt: t2},
+		{ID: "b", Weight: 3, Status: StatusDraining, RegisteredAt: t1},
+	})
+	all := set.All()
+	if !all[0].RegisteredAt.Equal(t2) || all[1].Status != StatusDraining {
+		t.Fatalf("Update did not apply Status/RegisteredAt changes: %+v", all)
+	}
+	if set.snapshot().weights != weightsBefore {
+		t.Fatal("Status/RegisteredAt update unexpectedly reset weighted round-robin state")
 	}
 }
 
