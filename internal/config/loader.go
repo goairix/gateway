@@ -102,11 +102,16 @@ func decodeSettings(v *viper.Viper, fullDocument bool) (*Config, error) {
 func setDefaults(v *viper.Viper) {
 	v.SetDefault("server.listen", ":8080")
 	v.SetDefault("server.shutdown_timeout", 30*time.Second)
+	v.SetDefault("server.read_header_timeout", 5*time.Second)
+	v.SetDefault("server.read_timeout", 15*time.Second)
+	v.SetDefault("server.write_timeout", 30*time.Second)
+	v.SetDefault("server.idle_timeout", 120*time.Second)
+	v.SetDefault("server.max_request_body_size", int64(10<<20)) // 默认 10 MiB，防止大请求体 OOM
 	v.SetDefault("log.level", "info")
-	v.SetDefault("log.output", "stdout")
 	v.SetDefault("health.path", "/health")
 	v.SetDefault("rate_limit.storage", "local")
 	v.SetDefault("rate_limit.algorithm", "sliding_window")
+	v.SetDefault("rate_limit.max_keys", 100000)
 }
 
 // applyRouteDefaults 为路由设置默认值

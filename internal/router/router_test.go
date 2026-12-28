@@ -24,6 +24,8 @@ func TestRouter_Match(t *testing.T) {
 		expectedMatch   bool
 	}{
 		{"/api/users/123", "user-svc", true},
+		{"/api/users", "user-svc", true},
+		{"/api/users-admin", "api-svc", true},
 		{"/api/orders/456", "order-svc", true},
 		{"/api/other", "api-svc", true},
 		{"/health", "", false},

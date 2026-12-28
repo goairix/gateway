@@ -41,13 +41,23 @@ type EtcdSourceConfig = etcdsource.Config
 
 // ServerConfig HTTP服务器配置
 type ServerConfig struct {
-	RoutePrefix        string        `mapstructure:"route_prefix"`
-	Listen             string        `mapstructure:"listen"`
-	MaxRequestBodySize int64         `mapstructure:"max_request_body_size"`
-	ShutdownTimeout    time.Duration `mapstructure:"shutdown_timeout"`
-	ReadTimeout        time.Duration `mapstructure:"read_timeout"`  // 默认 15s
-	WriteTimeout       time.Duration `mapstructure:"write_timeout"` // 默认 30s
-	IdleTimeout        time.Duration `mapstructure:"idle_timeout"`  // 默认 120s
+	RoutePrefix        string           `mapstructure:"route_prefix"`
+	Listen             string           `mapstructure:"listen"`
+	MaxRequestBodySize int64            `mapstructure:"max_request_body_size"`
+	ShutdownTimeout    time.Duration    `mapstructure:"shutdown_timeout"`
+	ReadHeaderTimeout  time.Duration    `mapstructure:"read_header_timeout"` // 默认 5s
+	ReadTimeout        time.Duration    `mapstructure:"read_timeout"`        // 默认 15s
+	WriteTimeout       time.Duration    `mapstructure:"write_timeout"`       // 默认 30s
+	IdleTimeout        time.Duration    `mapstructure:"idle_timeout"`        // 默认 120s
+	TrustedProxies     []string         `mapstructure:"trusted_proxies"`     // 可信反向代理 IP/CIDR，用于安全解析 X-Forwarded-For
+	TLS                *ServerTLSConfig `mapstructure:"tls,omitempty"`       // 可选 HTTPS 服务端 TLS 配置
+}
+
+// ServerTLSConfig 网关服务端 HTTPS TLS 配置
+type ServerTLSConfig struct {
+	Enabled  bool   `mapstructure:"enabled"`
+	CertFile string `mapstructure:"cert_file"`
+	KeyFile  string `mapstructure:"key_file"`
 }
 
 // LogConfig 日志配置
@@ -60,10 +70,11 @@ type LogConfig struct {
 
 // TelemetryConfig 链路追踪配置
 type TelemetryConfig struct {
-	Enabled     bool           `mapstructure:"enabled"`
-	ServiceName string         `mapstructure:"service_name"`
-	Exporter    ExporterConfig `mapstructure:"exporter"`
-	Sampler     SamplerConfig  `mapstructure:"sampler"`
+	Enabled            bool           `mapstructure:"enabled"`
+	ServiceName        string         `mapstructure:"service_name"`
+	TrustLegacyHeaders bool           `mapstructure:"trust_legacy_headers"` // 是否信任客户端传入的 X-Trace-Id 触发强制采样（默认关闭防采样 DoS）
+	Exporter           ExporterConfig `mapstructure:"exporter"`
+	Sampler            SamplerConfig  `mapstructure:"sampler"`
 }
 
 // ExporterConfig 追踪导出器配置
@@ -116,6 +127,7 @@ type RateLimitConfig struct {
 	Storage   string      `mapstructure:"storage"`
 	Redis     RedisConfig `mapstructure:"redis"`
 	Algorithm string      `mapstructure:"algorithm"`
+	MaxKeys   int         `mapstructure:"max_keys"` // 本地限流最大跟踪客户端 IP 数，默认 100000，防止内存打爆
 }
 
 // RedisConfig Redis连接配置
@@ -128,11 +140,12 @@ type RedisConfig struct {
 // RequestSignConfig 请求签名配置
 type RequestSignConfig struct {
 	Enabled         bool   `mapstructure:"enabled"`
-	Algorithm       string `mapstructure:"algorithm"`
+	Algorithm       string `mapstructure:"algorithm"`        // hmac-sha256 (默认) / hmac-sha512
 	SignHeader      string `mapstructure:"sign_header"`      // 签名请求头名称，默认 "X-Signature"
 	TimestampHeader string `mapstructure:"timestamp_header"` // 时间戳请求头名称，默认 "X-Timestamp"
-	Expire          int    `mapstructure:"expire"`           // 签名有效期（秒）
-	Secret          string `mapstructure:"secret"`           // HMAC 签名密钥
+	Expire          int    `mapstructure:"expire"`           // 签名有效期（秒），默认 300
+	Secret          string `mapstructure:"secret"`           // HMAC 签名密钥（启用时必填）
+	MaxBodySize     int64  `mapstructure:"max_body_size"`    // 签名验签允许缓冲的最大请求体字节数，默认 10MiB
 }
 
 // AuthSchemeConfig 认证方案配置
@@ -153,8 +166,9 @@ type JWTConfig struct {
 
 // APIKeyConfig API Key认证配置
 type APIKeyConfig struct {
-	Header string `mapstructure:"header"`
-	Query  string `mapstructure:"query"`
+	Header string   `mapstructure:"header"`
+	Query  string   `mapstructure:"query"`
+	Keys   []string `mapstructure:"keys"` // 允许的 API Key 列表（常量时间比对，至少配置一个有效密钥）
 }
 
 // OAuth2Config OAuth2认证配置
@@ -174,12 +188,21 @@ type RouteConfig struct {
 	Type               string                `mapstructure:"type"`
 	Timeout            time.Duration         `mapstructure:"timeout"`
 	Retry              RetryConfig           `mapstructure:"retry"`
+	CircuitBreaker     *CircuitBreakerConfig `mapstructure:"circuit_breaker,omitempty"`
 	LoadBalancer       string                `mapstructure:"load_balancer"`
 	Middleware         RouteMiddlewareConfig `mapstructure:"middleware"`
 	Canary             []CanaryRuleConfig    `mapstructure:"canary"`
 	WebSocket          *WebSocketConfig      `mapstructure:"websocket,omitempty"`
 	SSE                *SSEConfig            `mapstructure:"sse,omitempty"`
+	UpstreamTLS        *TLSConfig            `mapstructure:"upstream_tls,omitempty"`
 	MaxRequestBodySize *int64                `mapstructure:"max_request_body_size,omitempty"`
+}
+
+// CircuitBreakerConfig 路由级熔断器配置
+type CircuitBreakerConfig struct {
+	Enabled   bool          `mapstructure:"enabled"`
+	Threshold int           `mapstructure:"threshold"` // 连续失败次数阈值，默认 5
+	Timeout   time.Duration `mapstructure:"timeout"`   // 熔断打开后等待半开的时长，默认 30s
 }
 
 // RetryConfig 重试配置
@@ -214,10 +237,15 @@ type AuthRuleConfig struct {
 // ResolveMode 根据请求路径解析生效的鉴权模式
 // requestPath 是完整请求路径，prefix 是路由前缀
 func (c *RouteAuthConfig) ResolveMode(requestPath, prefix string) string {
-	// 提取相对于路由前缀的子路径
-	subPath := strings.TrimPrefix(requestPath, prefix)
+	normPrefix := strings.TrimRight(prefix, "/")
+	subPath := requestPath
+	if normPrefix != "" {
+		subPath = strings.TrimPrefix(requestPath, normPrefix)
+	}
 	if subPath == "" {
 		subPath = "/"
+	} else if !strings.HasPrefix(subPath, "/") {
+		subPath = "/" + subPath
 	}
 
 	// 按配置顺序匹配规则，首条命中即生效

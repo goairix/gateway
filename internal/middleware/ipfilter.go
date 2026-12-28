@@ -9,16 +9,22 @@ import (
 
 // ipFilter IP 过滤器核心逻辑
 type ipFilter struct {
-	mode    string // "whitelist" 或 "blacklist"
-	nets    []*net.IPNet
-	ips     []net.IP
-	enabled bool
+	mode        string // "whitelist" 或 "blacklist"
+	nets        []*net.IPNet
+	ips         []net.IP
+	enabled     bool
+	invalidMode bool
+	ipExtractor *ClientIPExtractor
 }
 
-func newIPFilter(cfg config.IPFilterConfig) *ipFilter {
+func newIPFilter(cfg config.IPFilterConfig, extractor *ClientIPExtractor) *ipFilter {
 	f := &ipFilter{
-		mode:    cfg.Mode,
-		enabled: len(cfg.List) > 0,
+		mode:        cfg.Mode,
+		enabled:     len(cfg.List) > 0,
+		ipExtractor: extractor,
+	}
+	if f.enabled && cfg.Mode != "whitelist" && cfg.Mode != "blacklist" {
+		f.invalidMode = true
 	}
 	for _, entry := range cfg.List {
 		_, cidr, err := net.ParseCIDR(entry)
@@ -61,8 +67,14 @@ func (f *ipFilter) middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		// 配置了名单但模式无效时 fail-closed，避免意外放行。
+		if f.invalidMode {
+			http.Error(w, "IP 过滤配置无效", http.StatusInternalServerError)
+			return
+		}
 
-		inList := f.contains(r.RemoteAddr)
+		clientIP := f.ipExtractor.Extract(r)
+		inList := f.contains(clientIP)
 
 		switch f.mode {
 		case "whitelist":
@@ -82,13 +94,21 @@ func (f *ipFilter) middleware(next http.Handler) http.Handler {
 }
 
 // NewGlobalIPFilter 创建全局 IP 过滤中间件（Pre-Route 阶段）
-func NewGlobalIPFilter(cfg config.IPFilterConfig) Middleware {
-	f := newIPFilter(cfg)
+func NewGlobalIPFilter(cfg config.IPFilterConfig, extractor ...*ClientIPExtractor) Middleware {
+	var ex *ClientIPExtractor
+	if len(extractor) > 0 {
+		ex = extractor[0]
+	}
+	f := newIPFilter(cfg, ex)
 	return f.middleware
 }
 
 // NewRouteIPFilter 创建路由级 IP 过滤中间件（Post-Route 阶段）
-func NewRouteIPFilter(cfg config.IPFilterConfig) Middleware {
-	f := newIPFilter(cfg)
+func NewRouteIPFilter(cfg config.IPFilterConfig, extractor ...*ClientIPExtractor) Middleware {
+	var ex *ClientIPExtractor
+	if len(extractor) > 0 {
+		ex = extractor[0]
+	}
+	f := newIPFilter(cfg, ex)
 	return f.middleware
 }

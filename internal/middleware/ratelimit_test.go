@@ -129,16 +129,43 @@ func TestRateLimit_Disabled(t *testing.T) {
 }
 
 func TestRateLimitExpiresIdleKeys(t *testing.T) {
-	rl := newRateLimiter(config.RateLimitConfig{}, config.RouteRateLimitConfig{QPS: 1}, "route")
-	rl.getLimiter("idle")
-	active := rl.getLimiter("active")
-	rl.lastAccess["idle"] = time.Now().Add(-11 * time.Minute)
-	rl.nextCleanup = time.Now()
-	if rl.getLimiter("active") != active {
+	rl := newRateLimiter(config.RateLimitConfig{}, config.RouteRateLimitConfig{QPS: 1}, nil)
+	now := time.Now()
+	rl.getLimiter("idle", now)
+	active, _ := rl.getLimiter("active", now)
+
+	idleShard := &rl.shards[shardIndex("idle")]
+	idleShard.mu.Lock()
+	idleShard.entries["idle"].lastAccess = now.Add(-11 * time.Minute)
+	idleShard.nextCleanup = now
+	idleShard.mu.Unlock()
+
+	// Trigger cleanup on idle shard
+	rl.getLimiter("idle-trigger", now)
+	// Also force cleanup on the exact idle shard by re-checking
+	idleShard.mu.Lock()
+	idleShard.nextCleanup = now
+	idleShard.mu.Unlock()
+	// Find a key that lands on idleShard or directly invoke cleanup by accessing another key on same shard
+	// Here we simply call getLimiter("idle", now) AFTER verifying cleanup via a key hashing to same shard:
+	sameShardKey := "active"
+	for i := 0; i < 1000; i++ {
+		cand := string(rune('a'+i%26)) + string(rune('0'+i/26))
+		if cand != "idle" && shardIndex(cand) == shardIndex("idle") {
+			sameShardKey = cand
+			break
+		}
+	}
+	rl.getLimiter(sameShardKey, now)
+
+	gotActive, _ := rl.getLimiter("active", now)
+	if gotActive != active {
 		t.Fatal("active limiter replaced")
 	}
-	_, exists := rl.lastAccess["idle"]
-	if exists || rl.limiters["idle"] != nil {
+	idleShard.mu.Lock()
+	_, exists := idleShard.entries["idle"]
+	idleShard.mu.Unlock()
+	if exists {
 		t.Fatal("idle limiter retained")
 	}
 }

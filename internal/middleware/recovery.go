@@ -44,7 +44,11 @@ func (w *recoveryResponseWriter) Unwrap() http.ResponseWriter {
 // Hijack 转发 Hijack 调用，支持 WebSocket 升级等需要接管底层连接的场景
 func (w *recoveryResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if hj, ok := w.ResponseWriter.(http.Hijacker); ok {
-		return hj.Hijack()
+		conn, rw, err := hj.Hijack()
+		if err == nil {
+			w.once.Do(func() { w.headerWritten = true })
+		}
+		return conn, rw, err
 	}
 	return nil, nil, http.ErrNotSupported
 }

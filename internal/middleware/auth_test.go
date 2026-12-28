@@ -142,6 +142,7 @@ func TestAPIKeyAuth_Header(t *testing.T) {
 	cfg := &config.APIKeyConfig{
 		Header: "X-API-Key",
 		Query:  "api_key",
+		Keys:   []string{"my-secret-key"},
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -160,6 +161,7 @@ func TestAPIKeyAuth_Query(t *testing.T) {
 	cfg := &config.APIKeyConfig{
 		Header: "X-API-Key",
 		Query:  "api_key",
+		Keys:   []string{"my-secret-key"},
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/?api_key=my-secret-key", nil)
@@ -177,6 +179,7 @@ func TestAPIKeyAuth_Missing(t *testing.T) {
 	cfg := &config.APIKeyConfig{
 		Header: "X-API-Key",
 		Query:  "api_key",
+		Keys:   []string{"my-secret-key"},
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -356,6 +359,7 @@ func TestAPIKeyAuth_Optional_NoKey(t *testing.T) {
 	cfg := &config.APIKeyConfig{
 		Header: "X-API-Key",
 		Query:  "api_key",
+		Keys:   []string{"my-secret-key"},
 	}
 
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

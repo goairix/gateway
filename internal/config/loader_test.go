@@ -78,7 +78,9 @@ func TestLoadChecksOnlyActiveRoutePolicies(t *testing.T) {
 		{"unsupported JWT algorithm", "local", "{type: jwt, jwt: {header: Authorization, secret: test-only, algorithms: [RS256]}}", "{auth: {scheme: example}}", true},
 		{"valid JWT", "local", jwt, "{auth: {scheme: example}}", false},
 		{"missing API key input", "local", "{type: api_key, api_key: {}}", "{auth: {scheme: example}}", true},
-		{"valid API key query", "local", "{type: api_key, api_key: {query: key}}", "{auth: {scheme: example}}", false},
+		{"missing API key secrets", "local", "{type: api_key, api_key: {query: key}}", "{auth: {scheme: example}}", true},
+		{"valid API key query", "local", "{type: api_key, api_key: {query: key, keys: [secret-k1]}}", "{auth: {scheme: example}}", false},
+		{"zero rate limit qps", "local", "{}", "{rate_limit: {enabled: true, qps: 0}}", true},
 		{"bad OAuth endpoint", "local", "{type: oauth2, oauth2: {introspect_endpoint: relative}}", "{auth: {scheme: example}}", true},
 		{"valid OAuth endpoint", "local", "{type: oauth2, oauth2: {introspect_endpoint: 'https://issuer.test/introspect'}}", "{auth: {scheme: example}}", false},
 	} {

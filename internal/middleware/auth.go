@@ -1,9 +1,12 @@
 package middleware
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -11,50 +14,107 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
-// NewAuth 创建认证中间件
-// 根据路由前缀和子路径规则动态决定鉴权模式（required/optional/none）
+const maxIntrospectResponseBytes = 1 << 20 // 1 MiB
+
+// NewAuth 创建认证中间件。
+// 根据路由前缀和子路径规则动态决定鉴权模式（required/optional/none），
+// 并在入口无条件清除客户端伪造的 ClaimsToHeaders 目标头。
 func NewAuth(scheme config.AuthSchemeConfig, authCfg config.RouteAuthConfig, routePrefix string) Middleware {
+	claimsHeaders := collectClaimsHeaders(scheme)
+	requiredMW := buildSchemeMiddleware(scheme, false)
+	optionalMW := buildSchemeMiddleware(scheme, true)
+
 	return func(next http.Handler) http.Handler {
+		requiredHandler := requiredMW(next)
+		optionalHandler := optionalMW(next)
+
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// 根据请求路径解析生效的鉴权模式
+			// 安全防护：无论 mode 是 none / optional / required，先无条件清除所有将由网关注入的身份头，
+			// 防止客户端伪造 X-User-Id / X-Role 等可信头透传至上游。
+			for _, headerKey := range claimsHeaders {
+				r.Header.Del(headerKey)
+			}
+
 			mode := authCfg.ResolveMode(r.URL.Path, routePrefix)
-
-			// none 模式直接放行
-			if mode == "none" {
+			switch mode {
+			case "none":
 				next.ServeHTTP(w, r)
-				return
-			}
-
-			optional := mode == "optional"
-
-			// 分发到对应的认证处理器
-			var handler Middleware
-			switch scheme.Type {
-			case "jwt":
-				handler = newJWTAuth(scheme.JWT, optional)
-			case "api_key":
-				handler = newAPIKeyAuth(scheme.APIKey, optional)
-			case "oauth2":
-				handler = newOAuth2Auth(scheme.OAuth2, optional)
+			case "optional":
+				optionalHandler.ServeHTTP(w, r)
 			default:
-				next.ServeHTTP(w, r)
-				return
+				requiredHandler.ServeHTTP(w, r)
 			}
+		})
+	}
+}
 
-			handler(next).ServeHTTP(w, r)
+func collectClaimsHeaders(scheme config.AuthSchemeConfig) []string {
+	var m map[string]string
+	switch scheme.Type {
+	case "jwt":
+		if scheme.JWT != nil {
+			m = scheme.JWT.ClaimsToHeaders
+		}
+	case "oauth2":
+		if scheme.OAuth2 != nil {
+			m = scheme.OAuth2.ClaimsToHeaders
+		}
+	}
+	if len(m) == 0 {
+		return nil
+	}
+	headers := make([]string, 0, len(m))
+	for _, h := range m {
+		if h != "" {
+			headers = append(headers, h)
+		}
+	}
+	return headers
+}
+
+func buildSchemeMiddleware(scheme config.AuthSchemeConfig, optional bool) Middleware {
+	switch scheme.Type {
+	case "jwt":
+		return newJWTAuth(scheme.JWT, optional)
+	case "api_key":
+		return newAPIKeyAuth(scheme.APIKey, optional)
+	case "oauth2":
+		return newOAuth2Auth(scheme.OAuth2, optional)
+	default:
+		return failClosedAuth("无效的认证方案配置")
+	}
+}
+
+func failClosedAuth(msg string) Middleware {
+	return func(http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, msg, http.StatusInternalServerError)
 		})
 	}
 }
 
 // newJWTAuth 创建 JWT 认证中间件
 func newJWTAuth(cfg *config.JWTConfig, optional bool) Middleware {
-	if cfg == nil {
-		return func(next http.Handler) http.Handler { return next }
+	if cfg == nil || cfg.Secret == "" || len(cfg.Algorithms) == 0 {
+		return failClosedAuth("JWT 认证配置不完整")
 	}
+	allowedAlgs := make(map[string]struct{}, len(cfg.Algorithms))
+	for _, alg := range cfg.Algorithms {
+		allowedAlgs[alg] = struct{}{}
+	}
+	secret := []byte(cfg.Secret)
+	headerName := cfg.Header
+	if headerName == "" {
+		headerName = "Authorization"
+	}
+
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// 从请求头获取 token
-			authHeader := r.Header.Get(cfg.Header)
+			for _, headerKey := range cfg.ClaimsToHeaders {
+				r.Header.Del(headerKey)
+			}
+
+			authHeader := r.Header.Get(headerName)
 			if authHeader == "" {
 				if optional {
 					next.ServeHTTP(w, r)
@@ -64,32 +124,20 @@ func newJWTAuth(cfg *config.JWTConfig, optional bool) Middleware {
 				return
 			}
 
-			// 解析 Bearer token
 			tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
-			if tokenStr == authHeader {
+			if tokenStr == authHeader || tokenStr == "" {
 				http.Error(w, "认证格式错误", http.StatusUnauthorized)
 				return
 			}
 
-			// 解析并验证 JWT
-			token, err := jwt.Parse(tokenStr, func(token *jwt.Token) (interface{}, error) {
-				// 验证签名算法是否在允许列表中
+			token, err := jwt.Parse(tokenStr, func(token *jwt.Token) (any, error) {
 				alg := token.Method.Alg()
-				allowed := false
-				for _, a := range cfg.Algorithms {
-					if a == alg {
-						allowed = true
-						break
-					}
-				}
-				if !allowed {
+				if _, ok := allowedAlgs[alg]; !ok {
 					return nil, fmt.Errorf("不支持的签名算法: %s", alg)
 				}
-
-				// 根据算法类型返回对应的密钥
 				switch {
 				case strings.HasPrefix(alg, "HS"):
-					return []byte(cfg.Secret), nil
+					return secret, nil
 				default:
 					return nil, fmt.Errorf("不支持的密钥类型: %s", alg)
 				}
@@ -100,7 +148,6 @@ func newJWTAuth(cfg *config.JWTConfig, optional bool) Middleware {
 				return
 			}
 
-			// 将 claims 注入到请求头
 			if claims, ok := token.Claims.(jwt.MapClaims); ok {
 				for claimKey, headerKey := range cfg.ClaimsToHeaders {
 					if val, exists := claims[claimKey]; exists {
@@ -114,17 +161,27 @@ func newJWTAuth(cfg *config.JWTConfig, optional bool) Middleware {
 	}
 }
 
-// newAPIKeyAuth 创建 API Key 认证中间件
+// newAPIKeyAuth 创建 API Key 认证中间件（常量时间密钥比对，未配置密钥时 fail-closed）
 func newAPIKeyAuth(cfg *config.APIKeyConfig, optional bool) Middleware {
 	if cfg == nil {
-		return func(next http.Handler) http.Handler { return next }
+		return failClosedAuth("API Key 认证配置不完整")
 	}
+	validKeys := make([][]byte, 0, len(cfg.Keys))
+	for _, k := range cfg.Keys {
+		if k != "" {
+			validKeys = append(validKeys, []byte(k))
+		}
+	}
+	if len(validKeys) == 0 {
+		return failClosedAuth("API Key 认证未配置有效密钥")
+	}
+
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// 先从 Header 中获取 API Key
-			apiKey := r.Header.Get(cfg.Header)
-
-			// 再从 Query 参数中获取
+			var apiKey string
+			if cfg.Header != "" {
+				apiKey = r.Header.Get(cfg.Header)
+			}
 			if apiKey == "" && cfg.Query != "" {
 				apiKey = r.URL.Query().Get(cfg.Query)
 			}
@@ -138,8 +195,18 @@ func newAPIKeyAuth(cfg *config.APIKeyConfig, optional bool) Middleware {
 				return
 			}
 
-			// API Key 验证逻辑（此处仅检查非空，具体验证由配置中心提供的密钥列表决定）
-			// 实际使用时需要与配置中心的密钥列表对比
+			candidate := []byte(apiKey)
+			matched := false
+			for _, k := range validKeys {
+				if subtle.ConstantTimeCompare(candidate, k) == 1 {
+					matched = true
+				}
+			}
+			if !matched {
+				http.Error(w, "无效的 API Key", http.StatusUnauthorized)
+				return
+			}
+
 			next.ServeHTTP(w, r)
 		})
 	}
@@ -147,16 +214,23 @@ func newAPIKeyAuth(cfg *config.APIKeyConfig, optional bool) Middleware {
 
 // newOAuth2Auth 创建 OAuth2 Token 内省认证中间件 (RFC 7662)
 func newOAuth2Auth(cfg *config.OAuth2Config, optional bool) Middleware {
-	if cfg == nil {
-		return func(next http.Handler) http.Handler { return next }
+	if cfg == nil || cfg.IntrospectEndpoint == "" {
+		return failClosedAuth("OAuth2 认证配置不完整")
 	}
 
-	// 创建带超时的 HTTP 客户端，避免使用无超时的 http.DefaultClient
-	httpClient := &http.Client{Timeout: 5 * time.Second}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConnsPerHost = 32
+	httpClient := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: transport,
+	}
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// 从 Authorization 头获取 Bearer token
+			for _, headerKey := range cfg.ClaimsToHeaders {
+				r.Header.Del(headerKey)
+			}
+
 			authHeader := r.Header.Get("Authorization")
 			if authHeader == "" {
 				if optional {
@@ -168,14 +242,14 @@ func newOAuth2Auth(cfg *config.OAuth2Config, optional bool) Middleware {
 			}
 
 			tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
-			if tokenStr == authHeader {
+			if tokenStr == authHeader || tokenStr == "" {
 				http.Error(w, "认证格式错误", http.StatusUnauthorized)
 				return
 			}
 
-			// 调用内省端点验证 token
-			introspectReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, cfg.IntrospectEndpoint,
-				strings.NewReader("token="+tokenStr))
+			// 使用 url.Values 安全编码表单体，防止 token 注入额外表单参数。
+			form := url.Values{"token": {tokenStr}}.Encode()
+			introspectReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, cfg.IntrospectEndpoint, strings.NewReader(form))
 			if err != nil {
 				http.Error(w, "内部错误", http.StatusInternalServerError)
 				return
@@ -188,22 +262,28 @@ func newOAuth2Auth(cfg *config.OAuth2Config, optional bool) Middleware {
 				http.Error(w, "认证服务不可用", http.StatusServiceUnavailable)
 				return
 			}
-			defer func() { _ = resp.Body.Close() }()
+			defer func() {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+			}()
 
-			var result map[string]interface{}
-			if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+			if resp.StatusCode != http.StatusOK {
+				http.Error(w, "认证服务响应异常", http.StatusServiceUnavailable)
+				return
+			}
+
+			var result map[string]any
+			if err := json.NewDecoder(io.LimitReader(resp.Body, maxIntrospectResponseBytes)).Decode(&result); err != nil {
 				http.Error(w, "认证响应解析失败", http.StatusInternalServerError)
 				return
 			}
 
-			// 检查 token 是否有效
 			active, _ := result["active"].(bool)
 			if !active {
 				http.Error(w, "Token 已失效", http.StatusUnauthorized)
 				return
 			}
 
-			// 将内省结果中的字段注入到请求头
 			for claimKey, headerKey := range cfg.ClaimsToHeaders {
 				if val, exists := result[claimKey]; exists {
 					r.Header.Set(headerKey, fmt.Sprintf("%v", val))

@@ -59,11 +59,25 @@ func (r *Router) MatchScoped(req *http.Request, prefix string) (*config.RouteCon
 		}
 	}
 	for i := range r.routes {
-		if strings.HasPrefix(path, r.routes[i].Prefix) {
+		if matchPrefixSegment(path, r.routes[i].Prefix) {
 			return &r.routes[i], true
 		}
 	}
 	return nil, false
+}
+
+// matchPrefixSegment 按路径段边界匹配路由前缀，防止 /api/v1/users 误匹配 /api/v1/users-admin。
+func matchPrefixSegment(path, prefix string) bool {
+	if prefix == "" || prefix == "/" {
+		return strings.HasPrefix(path, "/")
+	}
+	if strings.HasSuffix(prefix, "/") {
+		return strings.HasPrefix(path, prefix)
+	}
+	if !strings.HasPrefix(path, prefix) {
+		return false
+	}
+	return len(path) == len(prefix) || path[len(prefix)] == '/'
 }
 
 // StripPathPrefix preserves the upstream path's original escapes and its query.

@@ -1,9 +1,6 @@
 package middleware
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,12 +12,13 @@ import (
 	"github.com/goairix/gateway/internal/config"
 )
 
-// buildSignature 计算 HMAC-SHA256 签名，用于测试辅助
-// 签名内容为 body + timestamp 拼接
+// buildSignature 计算规范化 HMAC-SHA256 签名，用于测试辅助
 func buildSignature(secret, body, timestamp string) string {
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(body + timestamp))
-	return hex.EncodeToString(mac.Sum(nil))
+	sig, ok := ComputeRequestSignature("hmac-sha256", secret, http.MethodPost, "/", "", timestamp, []byte(body))
+	if !ok {
+		panic("invalid signature algorithm")
+	}
+	return sig
 }
 
 // captureBody 用于在请求签名验证后仍能读取请求体的测试 Handler

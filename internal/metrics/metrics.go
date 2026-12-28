@@ -22,6 +22,9 @@ type instruments struct {
 	requestDuration     metric.Float64Histogram
 	activeConnections   metric.Int64UpDownCounter
 	circuitBreakerState metric.Int64UpDownCounter
+
+	cbMu     sync.Mutex
+	cbStates map[string]string
 }
 
 var current atomic.Pointer[instruments]
@@ -38,11 +41,17 @@ func Register(p metric.MeterProvider) error {
 	count, countErr := meter.Int64Counter("gateway_request_total", metric.WithDescription("网关处理的请求总数"))
 	duration, durationErr := meter.Float64Histogram("gateway_request_duration", metric.WithDescription("网关请求处理时延（秒）"), metric.WithUnit("s"))
 	active, activeErr := meter.Int64UpDownCounter("gateway_active_connections", metric.WithDescription("当前活跃连接数（按连接类型区分）"))
-	circuit, circuitErr := meter.Int64UpDownCounter("gateway_circuit_breaker_state", metric.WithDescription("熔断器状态（按服务和状态区分）"))
+	circuit, circuitErr := meter.Int64UpDownCounter("gateway_circuit_breaker_state", metric.WithDescription("熔断器状态（按服务和状态区分，1=当前状态，0=非当前状态）"))
 	if err := errors.Join(countErr, durationErr, activeErr, circuitErr); err != nil {
 		return err
 	}
-	current.Store(&instruments{requestCounter: count, requestDuration: duration, activeConnections: active, circuitBreakerState: circuit})
+	current.Store(&instruments{
+		requestCounter:      count,
+		requestDuration:     duration,
+		activeConnections:   active,
+		circuitBreakerState: circuit,
+		cbStates:            make(map[string]string),
+	})
 	return nil
 }
 
@@ -72,73 +81,77 @@ func InitMetrics(cfg config.MetricsConfig) (func(context.Context) error, error) 
 }
 
 // RecordRequest 记录一次 HTTP 请求的总数及时延。
-// route：路由路径，method：HTTP 方法，statusCode：响应状态码，duration：请求耗时。
 func RecordRequest(route, method string, statusCode int, duration time.Duration) {
-	instruments := current.Load()
-	if instruments == nil {
+	RecordRequestContext(context.Background(), route, method, statusCode, duration)
+}
+
+// RecordRequestContext 携带请求上下文记录 HTTP 请求总数及时延（支持 OTel Exemplars）。
+func RecordRequestContext(ctx context.Context, route, method string, statusCode int, duration time.Duration) {
+	inst := current.Load()
+	if inst == nil {
 		return
 	}
-
-	ctx := context.Background()
-
-	// 公共属性集合
 	attrs := attribute.NewSet(
 		attribute.String("route", route),
 		attribute.String("method", method),
 		attribute.String("status_code", strconv.Itoa(statusCode)),
 	)
-
-	// 增加请求计数
-	instruments.requestCounter.Add(ctx, 1, metric.WithAttributeSet(attrs))
-
-	// 记录时延（转换为秒）
-	instruments.requestDuration.Record(ctx, duration.Seconds(), metric.WithAttributeSet(attrs))
+	inst.requestCounter.Add(ctx, 1, metric.WithAttributeSet(attrs))
+	inst.requestDuration.Record(ctx, duration.Seconds(), metric.WithAttributeSet(attrs))
 }
 
 // IncrActiveConn 增加指定类型的活跃连接数。
-// connType 取值：ws（WebSocket）、sse（Server-Sent Events）、http（普通 HTTP）。
 func IncrActiveConn(connType string) {
-	instruments := current.Load()
-	if instruments == nil {
+	IncrActiveConnContext(context.Background(), connType)
+}
+
+// IncrActiveConnContext 携带上下文增加活跃连接数。
+func IncrActiveConnContext(ctx context.Context, connType string) {
+	inst := current.Load()
+	if inst == nil {
 		return
 	}
-	instruments.activeConnections.Add(
-		context.Background(),
-		1,
-		metric.WithAttributes(attribute.String("type", connType)),
-	)
+	inst.activeConnections.Add(ctx, 1, metric.WithAttributes(attribute.String("type", connType)))
 }
 
 // DecrActiveConn 减少指定类型的活跃连接数。
-// connType 取值：ws（WebSocket）、sse（Server-Sent Events）、http（普通 HTTP）。
 func DecrActiveConn(connType string) {
-	instruments := current.Load()
-	if instruments == nil {
-		return
-	}
-	instruments.activeConnections.Add(
-		context.Background(),
-		-1,
-		metric.WithAttributes(attribute.String("type", connType)),
-	)
+	DecrActiveConnContext(context.Background(), connType)
 }
 
-// SetCircuitBreakerState 更新熔断器状态指标。
-// service：服务名称，state：状态值（closed/open/half_open）。
-// 每次调用将对应 (service, state) 组合的计数器加 1，
-// 适用于记录状态变更事件；若需精确跟踪当前状态，
-// 调用方应在切换前对旧状态执行相反操作（Add -1）。
-func SetCircuitBreakerState(service, state string) {
-	instruments := current.Load()
-	if instruments == nil {
+// DecrActiveConnContext 携带上下文减少活跃连接数。
+func DecrActiveConnContext(ctx context.Context, connType string) {
+	inst := current.Load()
+	if inst == nil {
 		return
 	}
-	instruments.circuitBreakerState.Add(
-		context.Background(),
-		1,
-		metric.WithAttributes(
+	inst.activeConnections.Add(ctx, -1, metric.WithAttributes(attribute.String("type", connType)))
+}
+
+// SetCircuitBreakerState 精确更新指定服务的熔断器当前状态（对旧状态减 1、新状态加 1，幂等无漂移）。
+func SetCircuitBreakerState(service, state string) {
+	inst := current.Load()
+	if inst == nil {
+		return
+	}
+	inst.cbMu.Lock()
+	prev, existed := inst.cbStates[service]
+	if existed && prev == state {
+		inst.cbMu.Unlock()
+		return
+	}
+	inst.cbStates[service] = state
+	inst.cbMu.Unlock()
+
+	ctx := context.Background()
+	if existed {
+		inst.circuitBreakerState.Add(ctx, -1, metric.WithAttributes(
 			attribute.String("service", service),
-			attribute.String("state", state),
-		),
-	)
+			attribute.String("state", prev),
+		))
+	}
+	inst.circuitBreakerState.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("service", service),
+		attribute.String("state", state),
+	))
 }

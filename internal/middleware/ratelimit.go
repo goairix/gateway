@@ -1,9 +1,8 @@
 package middleware
 
 import (
-	"fmt"
+	"hash/fnv"
 	"log/slog"
-	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -11,27 +10,27 @@ import (
 	"github.com/goairix/gateway/internal/config"
 )
 
-// limiter 限流器接口，不同算法实现此接口
+const (
+	rateLimitShards        = 64
+	defaultRateLimitMaxKey = 100000
+	maxInitialWindowCap    = 64
+)
+
 type limiter interface {
-	allow() bool
+	allow(now time.Time) bool
 }
 
-// slidingWindowCounter 滑动窗口计数器，用于实现本地内存限流
 type slidingWindowCounter struct {
 	mu       sync.Mutex
-	requests []time.Time // 记录每次请求的时间戳
-	qps      int         // 每秒最大请求数
+	requests []time.Time
+	qps      int
 }
 
-// allow 判断当前请求是否允许通过，返回 true 表示允许，false 表示超限
-func (c *slidingWindowCounter) allow() bool {
+func (c *slidingWindowCounter) allow(now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	now := time.Now()
 	windowStart := now.Add(-time.Second)
-
-	// 移除窗口外的旧记录
 	valid := c.requests[:0]
 	for _, t := range c.requests {
 		if t.After(windowStart) {
@@ -40,40 +39,34 @@ func (c *slidingWindowCounter) allow() bool {
 	}
 	c.requests = valid
 
-	// 判断窗口内请求数是否已达上限
 	if len(c.requests) >= c.qps {
 		return false
 	}
-
-	// 记录本次请求时间戳
 	c.requests = append(c.requests, now)
 	return true
 }
 
-// tokenBucket 令牌桶限流器
 type tokenBucket struct {
 	mu         sync.Mutex
-	tokens     float64   // 当前可用令牌数
-	maxTokens  float64   // 桶容量（等于 QPS）
-	refillRate float64   // 每秒补充的令牌数（等于 QPS）
-	lastRefill time.Time // 上次补充令牌的时间
+	tokens     float64
+	maxTokens  float64
+	refillRate float64
+	lastRefill time.Time
 }
 
-// allow 判断是否允许通过，消耗一个令牌
-func (tb *tokenBucket) allow() bool {
+func (tb *tokenBucket) allow(now time.Time) bool {
 	tb.mu.Lock()
 	defer tb.mu.Unlock()
 
-	now := time.Now()
-	// 根据经过时间补充令牌
 	elapsed := now.Sub(tb.lastRefill).Seconds()
-	tb.tokens += elapsed * tb.refillRate
-	if tb.tokens > tb.maxTokens {
-		tb.tokens = tb.maxTokens
+	if elapsed > 0 {
+		tb.tokens += elapsed * tb.refillRate
+		if tb.tokens > tb.maxTokens {
+			tb.tokens = tb.maxTokens
+		}
+		tb.lastRefill = now
 	}
-	tb.lastRefill = now
 
-	// 尝试消耗一个令牌
 	if tb.tokens < 1 {
 		return false
 	}
@@ -81,51 +74,100 @@ func (tb *tokenBucket) allow() bool {
 	return true
 }
 
-// rateLimiter 限流器，维护所有路由+IP 组合的限流实例
-type rateLimiter struct {
-	mu          sync.Mutex
-	limiters    map[string]limiter
-	lastAccess  map[string]time.Time // 每个 key 的最后访问时间
-	nextCleanup time.Time
-	qps         int
-	routeName   string
-	algorithm   string // "sliding_window" | "token_bucket"
+type limiterEntry struct {
+	lim        limiter
+	lastAccess time.Time
 }
 
-// newRateLimiter 创建新的限流器实例
-func newRateLimiter(globalCfg config.RateLimitConfig, routeCfg config.RouteRateLimitConfig, routeName string) *rateLimiter {
+type rateLimitShard struct {
+	mu          sync.Mutex
+	entries     map[string]*limiterEntry
+	nextCleanup time.Time
+}
+
+// rateLimiter 使用 64 分片锁与容量上限，避免高并发单锁争用和 IP 轮换 OOM 攻击。
+type rateLimiter struct {
+	shards      [rateLimitShards]rateLimitShard
+	maxPerShard int
+	qps         int
+	algorithm   string
+	ipExtractor *ClientIPExtractor
+}
+
+func newRateLimiter(globalCfg config.RateLimitConfig, routeCfg config.RouteRateLimitConfig, ipExtractor *ClientIPExtractor) *rateLimiter {
 	algorithm := globalCfg.Algorithm
 	if algorithm == "" {
 		algorithm = "sliding_window"
 	}
-	return &rateLimiter{
-		nextCleanup: time.Now().Add(5 * time.Minute),
-		limiters:    make(map[string]limiter),
-		lastAccess:  make(map[string]time.Time),
-		qps:         routeCfg.QPS,
-		routeName:   routeName,
-		algorithm:   algorithm,
+	maxKeys := globalCfg.MaxKeys
+	if maxKeys <= 0 {
+		maxKeys = defaultRateLimitMaxKey
 	}
-}
-
-// getLimiter 获取或创建指定键对应的限流器
-func (rl *rateLimiter) getLimiter(key string) limiter {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
+	maxPerShard := (maxKeys + rateLimitShards - 1) / rateLimitShards
+	if maxPerShard < 1 {
+		maxPerShard = 1
+	}
 
 	now := time.Now()
-	if !now.Before(rl.nextCleanup) {
-		for k, last := range rl.lastAccess {
-			if now.Sub(last) > 10*time.Minute {
-				delete(rl.limiters, k)
-				delete(rl.lastAccess, k)
+	rl := &rateLimiter{
+		maxPerShard: maxPerShard,
+		qps:         routeCfg.QPS,
+		algorithm:   algorithm,
+		ipExtractor: ipExtractor,
+	}
+	for i := range rl.shards {
+		rl.shards[i].entries = make(map[string]*limiterEntry)
+		rl.shards[i].nextCleanup = now.Add(5 * time.Minute)
+	}
+	return rl
+}
+
+func shardIndex(key string) uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return h.Sum32() & (rateLimitShards - 1)
+}
+
+func (rl *rateLimiter) getLimiter(key string, now time.Time) (limiter, bool) {
+	shard := &rl.shards[shardIndex(key)]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	if !now.Before(shard.nextCleanup) {
+		for k, entry := range shard.entries {
+			if now.Sub(entry.lastAccess) > 10*time.Minute {
+				delete(shard.entries, k)
 			}
 		}
-		rl.nextCleanup = now.Add(5 * time.Minute)
+		shard.nextCleanup = now.Add(5 * time.Minute)
 	}
-	rl.lastAccess[key] = now
-	if l, ok := rl.limiters[key]; ok {
-		return l
+
+	if entry, ok := shard.entries[key]; ok {
+		entry.lastAccess = now
+		return entry.lim, true
+	}
+
+	// 容量满时先尝试清理已过期条目；仍满则淘汰最旧条目或拒绝，确保内存有界。
+	if len(shard.entries) >= rl.maxPerShard {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, entry := range shard.entries {
+			if now.Sub(entry.lastAccess) > time.Minute {
+				delete(shard.entries, k)
+				continue
+			}
+			if oldestKey == "" || entry.lastAccess.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = entry.lastAccess
+			}
+		}
+		if len(shard.entries) >= rl.maxPerShard {
+			if oldestKey != "" {
+				delete(shard.entries, oldestKey)
+			} else {
+				return nil, false
+			}
+		}
 	}
 
 	var l limiter
@@ -138,56 +180,50 @@ func (rl *rateLimiter) getLimiter(key string) limiter {
 			lastRefill: now,
 		}
 	default:
-		// 默认使用滑动窗口
+		initCap := min(rl.qps, maxInitialWindowCap)
 		l = &slidingWindowCounter{
-			requests: make([]time.Time, 0, rl.qps),
+			requests: make([]time.Time, 0, initCap),
 			qps:      rl.qps,
 		}
 	}
-	rl.limiters[key] = l
-	return l
+	shard.entries[key] = &limiterEntry{lim: l, lastAccess: now}
+	return l, true
 }
 
-// buildKey 根据路由名称和客户端 IP 构造限流键
-func (rl *rateLimiter) buildKey(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	return fmt.Sprintf("%s:%s", rl.routeName, host)
-}
-
-// middleware 返回限流中间件处理函数
 func (rl *rateLimiter) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		key := rl.buildKey(r)
-		l := rl.getLimiter(key)
-
-		if !l.allow() {
-			// 超限时返回 429，并设置 Retry-After 头（1 秒后重试）
+		now := time.Now()
+		key := rl.ipExtractor.Extract(r)
+		l, ok := rl.getLimiter(key, now)
+		if !ok || !l.allow(now) {
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "请求过于频繁，请稍后重试", http.StatusTooManyRequests)
 			return
 		}
-
 		next.ServeHTTP(w, r)
 	})
 }
 
-// NewRateLimit 创建路由级限流中间件
-// globalCfg 为全局限流配置，routeCfg 为路由级限流配置，routeName 为路由名称（用于限流键隔离）
-func NewRateLimit(globalCfg config.RateLimitConfig, routeCfg config.RouteRateLimitConfig, routeName string) Middleware {
-	// 限流未启用时直接透传
+// NewRateLimit 创建路由级限流中间件。
+func NewRateLimit(globalCfg config.RateLimitConfig, routeCfg config.RouteRateLimitConfig, routeName string, extractor ...*ClientIPExtractor) Middleware {
 	if !routeCfg.Enabled {
 		return func(next http.Handler) http.Handler { return next }
 	}
-
-	// Redis 存储模式尚未实现，启动时报错避免静默放行所有请求
+	if routeCfg.QPS <= 0 {
+		return func(http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "限流配置无效", http.StatusInternalServerError)
+			})
+		}
+	}
 	if globalCfg.Storage == "redis" {
 		slog.Error("Redis 限流存储尚未实现，回退到本地内存模式", "route", routeName)
 		globalCfg.Storage = "local"
 	}
-
-	rl := newRateLimiter(globalCfg, routeCfg, routeName)
+	var ex *ClientIPExtractor
+	if len(extractor) > 0 {
+		ex = extractor[0]
+	}
+	rl := newRateLimiter(globalCfg, routeCfg, ex)
 	return rl.middleware
 }

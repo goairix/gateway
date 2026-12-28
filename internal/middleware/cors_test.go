@@ -27,11 +27,15 @@ func TestCORS_Preflight(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodOptions, "/api/resource", nil)
 	req.Header.Set("Origin", "https://example.com")
+	req.Header.Set("Access-Control-Request-Method", "POST")
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 
 	if w.Code != http.StatusNoContent {
 		t.Errorf("期望状态码 %d，实际 %d", http.StatusNoContent, w.Code)
+	}
+	if got := w.Header().Get("Vary"); got == "" {
+		t.Error("CORS 响应应包含 Vary: Origin")
 	}
 	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "https://example.com" {
 		t.Errorf("Access-Control-Allow-Origin 期望 %q，实际 %q", "https://example.com", got)

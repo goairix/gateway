@@ -43,7 +43,7 @@ func TestTracing(t *testing.T) {
 			otel.SetTracerProvider(tp)
 			defer otel.SetTracerProvider(previous)
 
-			handler := NewTracing()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler := NewTracing(true)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				sc := trace.SpanContextFromContext(r.Context())
 				forwarded := propagation.TraceContext{}.Extract(t.Context(), propagation.HeaderCarrier(r.Header))
 				parent := trace.SpanContextFromContext(forwarded)
