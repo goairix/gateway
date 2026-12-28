@@ -22,8 +22,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/goairix/gateway/config"
-	"github.com/goairix/gateway/server"
+	"github.com/goairix/gateway/internal/config"
+	"github.com/goairix/gateway/internal/server"
 )
 
 type Node struct{ Name, URL string }

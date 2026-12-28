@@ -9,7 +9,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/internal/config"
 	"go.yaml.in/yaml/v3"
 )
 

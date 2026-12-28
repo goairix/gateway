@@ -3,7 +3,7 @@ package discovery
 import (
 	"sync/atomic"
 
-	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/internal/config"
 )
 
 type filteredSnapshot struct {

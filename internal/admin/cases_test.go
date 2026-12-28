@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/goairix/gateway/router"
+	"github.com/goairix/gateway/internal/router"
 )
 
 func TestCaseDifferences(t *testing.T) {

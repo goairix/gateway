@@ -14,11 +14,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/internal/config"
 	"github.com/goairix/gateway/discovery"
-	"github.com/goairix/gateway/pkg/logger"
-	"github.com/goairix/gateway/pkg/telemetry"
-	"github.com/goairix/gateway/server"
+	"github.com/goairix/gateway/internal/logger"
+	"github.com/goairix/gateway/internal/telemetry"
+	"github.com/goairix/gateway/internal/server"
 	"github.com/goairix/observability"
 )
 

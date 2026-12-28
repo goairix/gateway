@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/internal/config"
 	"github.com/goairix/registry"
 	registryetcd "github.com/goairix/registry/backend/etcd"
 	clientv3 "go.etcd.io/etcd/client/v3"

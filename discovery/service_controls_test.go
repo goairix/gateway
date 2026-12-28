@@ -3,7 +3,7 @@ package discovery
 import (
 	"testing"
 
-	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/internal/config"
 )
 
 func TestServiceControlsKeepSourceImmutable(t *testing.T) {

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/internal/config"
 )
 
 func TestServiceControlOperations(t *testing.T) {

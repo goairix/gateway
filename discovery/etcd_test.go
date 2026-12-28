@@ -3,31 +3,11 @@ package discovery
 import (
 	"errors"
 	"fmt"
-	"os"
 	"strconv"
 	"testing"
 
-	"github.com/goairix/gateway/pkg/logger"
 	"github.com/goairix/registry"
 )
-
-func TestMain(m *testing.M) {
-	// 日志按工作目录写入 var/logs，隔离测试产物。
-	dir, err := os.MkdirTemp("", "gateway-discovery-test-")
-	if err != nil {
-		panic(err)
-	}
-	defer func() {
-		if err := os.RemoveAll(dir); err != nil {
-			panic(err)
-		}
-	}()
-	if err := os.Chdir(dir); err != nil {
-		panic(err)
-	}
-	logger.InitLogger(false)
-	m.Run()
-}
 
 func TestEtcdDiscovery_GetInstances_FromCache(t *testing.T) {
 	d := &EtcdDiscovery{

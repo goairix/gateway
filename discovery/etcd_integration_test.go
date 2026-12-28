@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/internal/config"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 

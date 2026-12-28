@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	shared "github.com/goairix/config"
-	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/internal/config"
 	"github.com/spf13/viper"
 )
 

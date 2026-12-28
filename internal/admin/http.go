@@ -13,7 +13,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/internal/config"
 )
 
 //go:embed web/dist

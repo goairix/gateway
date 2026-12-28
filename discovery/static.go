@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"maps"
 
-	"github.com/goairix/gateway/config"
+	"github.com/goairix/gateway/internal/config"
 )
 
 // StaticDiscovery 基于静态配置文件的服务发现实现
