@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"context"
 	"maps"
 	"net"
 	"strconv"
@@ -9,8 +10,9 @@ import (
 
 // 服务实例状态常量
 const (
-	StatusUp   = "up"   // 正常服务
-	StatusDown = "down" // 已下线
+	StatusUp       = "up"       // 正常服务
+	StatusDraining = "draining" // 排水中（不接收新流量）
+	StatusDown     = "down"     // 已下线
 )
 
 // ServiceInstance 表示一个后端服务实例
@@ -27,7 +29,8 @@ type ServiceInstance struct {
 	Metadata     map[string]string
 }
 
-func (si ServiceInstance) controlID() string {
+// EffectiveControlID 返回用于管控匹配的稳定实例标识。
+func (si ServiceInstance) EffectiveControlID() string {
 	if si.ControlID != "" {
 		return si.ControlID
 	}
@@ -59,6 +62,11 @@ func ViewInstances(instances []ServiceInstance) InstanceSnapshot {
 	return InstanceSnapshot{instances: instances}
 }
 
+// NewImmutableSnapshot 创建受保护的不可变实例快照，供各服务发现后端实现发布只读视图。
+func NewImmutableSnapshot(instances []ServiceInstance) InstanceSnapshot {
+	return InstanceSnapshot{instances: instances, immutable: true}
+}
+
 func (s InstanceSnapshot) Len() int { return len(s.instances) }
 
 func (s InstanceSnapshot) Weight(i int) int { return s.instances[i].Weight }
@@ -72,7 +80,8 @@ func (s InstanceSnapshot) Instance(i int) ServiceInstance {
 	return inst
 }
 
-func (s InstanceSnapshot) cloneInstances() []ServiceInstance {
+// CloneInstances 返回所有实例及其元数据的独立副本。
+func (s InstanceSnapshot) CloneInstances() []ServiceInstance {
 	result := make([]ServiceInstance, s.Len())
 	for i := range result {
 		result[i] = s.Instance(i)
@@ -80,13 +89,25 @@ func (s InstanceSnapshot) cloneInstances() []ServiceInstance {
 	return result
 }
 
-// Discovery 定义服务发现接口。
-// 启动时优先使用注册中心实现，不可用时自动降级到静态路由实现。
+// Discovery 定义服务发现核心接口。
 type Discovery interface {
-	// GetInstances 获取指定服务名的所有实例
+	// GetInstances 获取指定服务名的可用实例副本
 	GetInstances(serviceName string) ([]ServiceInstance, error)
-	// Watch 监听指定服务的实例变更
-	Watch(serviceName string, callback func([]ServiceInstance)) error
-	// Stop 停止服务发现
+	// Stop 停止服务发现并释放底层资源
 	Stop() error
+}
+
+// Snapshotter 是可选的高性能快照接口，用于零拷贝热路径负载均衡。
+type Snapshotter interface {
+	GetSnapshot(serviceName string) (InstanceSnapshot, error)
+}
+
+// Inventorier 是可选的管控清单接口，用于向管理面暴露只读服务实例视图。
+type Inventorier interface {
+	Inventory() Inventory
+}
+
+// Pinger 是可选的后端连通性检查接口，用于诊断和健康检查。
+type Pinger interface {
+	Ping(ctx context.Context) error
 }

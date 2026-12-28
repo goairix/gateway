@@ -2,9 +2,21 @@ package discovery
 
 import (
 	"sync/atomic"
-
-	"github.com/goairix/gateway/internal/config"
 )
+
+// ServiceControl 描述针对单个服务的流量管控规则（暂停、实例下线、权重覆盖）。
+type ServiceControl struct {
+	Service   string            `json:"service" mapstructure:"service"`
+	Paused    bool              `json:"paused" mapstructure:"paused"`
+	Instances []InstanceControl `json:"instances" mapstructure:"instances"`
+}
+
+// InstanceControl 描述针对单个实例的管控覆盖。
+type InstanceControl struct {
+	ID      string `json:"id" mapstructure:"id"`
+	Offline bool   `json:"offline" mapstructure:"offline"`
+	Weight  *int   `json:"weight,omitempty" mapstructure:"weight"`
+}
 
 type filteredSnapshot struct {
 	first  *ServiceInstance
@@ -15,18 +27,18 @@ type filteredSnapshot struct {
 type serviceControl struct {
 	cache     atomic.Pointer[filteredSnapshot]
 	paused    bool
-	instances map[string]config.InstanceControl
+	instances map[string]InstanceControl
 }
 
 // WithServiceControls applies the active configuration to live discovery results
 // before load balancing. A config reload replaces this lookup as a unit.
-func WithServiceControls(lookup func(string) (InstanceSnapshot, error), controls []config.ServiceControl) func(string) (InstanceSnapshot, error) {
+func WithServiceControls(lookup func(string) (InstanceSnapshot, error), controls []ServiceControl) func(string) (InstanceSnapshot, error) {
 	if len(controls) == 0 {
 		return lookup
 	}
 	byService := make(map[string]*serviceControl, len(controls))
 	for _, c := range controls {
-		instances := make(map[string]config.InstanceControl, len(c.Instances))
+		instances := make(map[string]InstanceControl, len(c.Instances))
 		for _, inst := range c.Instances {
 			instances[inst.ID] = inst
 		}
@@ -61,7 +73,7 @@ func (control *serviceControl) apply(snapshot InstanceSnapshot) InstanceSnapshot
 	// The backing slice and its metadata belong to discovery. Copy on first change.
 	var filtered []ServiceInstance
 	for i, inst := range snapshot.instances {
-		override, ok := control.instances[inst.controlID()]
+		override, ok := control.instances[inst.EffectiveControlID()]
 		drop := ok && (override.Offline || (override.Weight != nil && *override.Weight == 0))
 		reweight := ok && override.Weight != nil && inst.Weight != *override.Weight
 		if filtered == nil && (drop || reweight) {

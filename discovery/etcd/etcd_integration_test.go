@@ -1,4 +1,4 @@
-package discovery
+package etcd
 
 import (
 	"context"
@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goairix/gateway/internal/config"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
@@ -41,7 +40,7 @@ func TestHTTPInventoryTracksValidInstances(t *testing.T) {
 	put("orders/one", `{"host":"localhost","port":80,"status":"down","version":"v3","weight":2}`)
 	put("orders/invalid", `{"address":"localhost:81","status":"up"}`)
 	put("orders/grpc/sub", `{"host":"localhost","port":82}`)
-	d, err := NewEtcdDiscovery(&config.EtcdConfig{Endpoints: []string{endpoint}, Prefix: prefix})
+	d, err := New(&Config{Endpoints: []string{endpoint}, Prefix: prefix})
 	if err != nil {
 		t.Fatal(err)
 	}

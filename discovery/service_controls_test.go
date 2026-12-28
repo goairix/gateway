@@ -2,19 +2,22 @@ package discovery
 
 import (
 	"testing"
-
-	"github.com/goairix/gateway/internal/config"
 )
 
 func TestServiceControlsKeepSourceImmutable(t *testing.T) {
-	d := &EtcdDiscovery{instances: map[string]serviceInstances{"api": newServiceInstances([]ServiceInstance{
-		{ID: "down", Status: StatusDown}, {ID: "offline", Status: StatusUp}, {ID: "zero", Status: StatusUp, Weight: 3},
-		{ID: "current", Status: StatusUp, Weight: 8, Metadata: map[string]string{"region": "test"}},
-		{ID: "unmanaged", Status: StatusUp, Weight: 6},
-	})}}
+	cache := NewCache("test")
+	cache.Replace(map[string][]ServiceInstance{
+		"api": {
+			{ID: "down", Status: StatusDown},
+			{ID: "offline", Status: StatusUp},
+			{ID: "zero", Status: StatusUp, Weight: 3},
+			{ID: "current", Status: StatusUp, Weight: 8, Metadata: map[string]string{"region": "test"}},
+			{ID: "unmanaged", Status: StatusUp, Weight: 6},
+		},
+	}, true)
 	weight, zero := 4, 0
-	lookup := WithServiceControls(d.GetSnapshot, []config.ServiceControl{
-		{Service: "api", Instances: []config.InstanceControl{
+	lookup := WithServiceControls(cache.GetSnapshot, []ServiceControl{
+		{Service: "api", Instances: []InstanceControl{
 			{ID: "down", Weight: &weight}, {ID: "offline", Offline: true}, {ID: "zero", Weight: &zero},
 			{ID: "current", Weight: &weight},
 		}},
@@ -26,19 +29,17 @@ func TestServiceControlsKeepSourceImmutable(t *testing.T) {
 	if allocs := testing.AllocsPerRun(100, func() { _, _ = lookup("api") }); allocs != 0 {
 		t.Fatalf("stable controlled snapshot allocates %v times", allocs)
 	}
-	source, err := d.GetSnapshot("api")
+	source, err := cache.GetSnapshot("api")
 	if err != nil || source.Len() != 4 || source.Weight(2) != 8 {
 		t.Fatal(source, err)
 	}
-	d.mu.Lock()
-	d.instances["api"] = newServiceInstances([]ServiceInstance{{ID: "replacement", Status: StatusUp, Weight: 7}})
-	d.mu.Unlock()
+	cache.SetService("api", []ServiceInstance{{ID: "replacement", Status: StatusUp, Weight: 7}})
 	refreshed, err := lookup("api")
 	if err != nil || refreshed.Len() != 1 || refreshed.ID(0) != "replacement" || got.ID(0) != "current" {
 		t.Fatal(refreshed, err)
 	}
-	for _, controls := range [][]config.ServiceControl{nil, {{Service: "other", Paused: true}}, {{Service: "api", Instances: []config.InstanceControl{{ID: "absent", Offline: true}}}}} {
-		find := WithServiceControls(d.GetSnapshot, controls)
+	for _, controls := range [][]ServiceControl{nil, {{Service: "other", Paused: true}}, {{Service: "api", Instances: []InstanceControl{{ID: "absent", Offline: true}}}}} {
+		find := WithServiceControls(cache.GetSnapshot, controls)
 		if allocs := testing.AllocsPerRun(100, func() { _, _ = find("api") }); allocs != 0 {
 			t.Fatalf("unchanged lookup allocates %v times", allocs)
 		}
@@ -46,11 +47,12 @@ func TestServiceControlsKeepSourceImmutable(t *testing.T) {
 }
 
 func TestStaticControlsFollowEndpointAfterReordering(t *testing.T) {
-	first := config.StaticInstanceConfig{Host: "::1", Port: 8080}
-	second := config.StaticInstanceConfig{Host: "localhost", Port: 8081, ID: "secondary"}
-	controls := []config.ServiceControl{{Service: "users", Instances: []config.InstanceControl{{ID: "[::1]:8080", Offline: true}, {ID: "secondary", Weight: new(3)}}}}
-	for _, ordering := range [][]config.StaticInstanceConfig{{first, second}, {second, first}} {
-		d := NewStaticDiscovery(&config.StaticDiscoveryConfig{Services: map[string][]config.StaticInstanceConfig{"users": ordering}})
+	first := StaticInstance{Host: "::1", Port: 8080}
+	second := StaticInstance{Host: "localhost", Port: 8081, ID: "secondary"}
+	w := 3
+	controls := []ServiceControl{{Service: "users", Instances: []InstanceControl{{ID: "[::1]:8080", Offline: true}, {ID: "secondary", Weight: &w}}}}
+	for _, ordering := range [][]StaticInstance{{first, second}, {second, first}} {
+		d := NewStaticDiscovery(&StaticConfig{Services: map[string][]StaticInstance{"users": ordering}})
 		raw, _ := d.GetSnapshot("users")
 		if raw.ID(0) != "users-0" {
 			t.Fatal(raw)

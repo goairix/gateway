@@ -27,12 +27,12 @@ func TestStaticControlIDsAllowRepeatedAddressButRejectAmbiguousExplicitID(t *tes
 	base := StaticInstanceConfig{Host: "backend", Port: 8080}
 	other := StaticInstanceConfig{Host: "other", Port: 8081, ID: "backend:8080"}
 	cfg := StaticDiscoveryConfig{Services: map[string][]StaticInstanceConfig{"api": {base, base}}}
-	if err := cfg.validateControlIDs(); err != nil {
+	if err := validateStaticControlIDs(&cfg); err != nil {
 		t.Fatal(err)
 	}
 	for _, instances := range [][]StaticInstanceConfig{{base, other}, {other, base}, {other, other}} {
 		cfg.Services["api"] = instances
-		if err := cfg.validateControlIDs(); err == nil {
+		if err := validateStaticControlIDs(&cfg); err == nil {
 			t.Fatalf("accepted ambiguous selectors: %+v", instances)
 		}
 	}

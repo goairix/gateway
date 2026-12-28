@@ -2,13 +2,11 @@ package discovery
 
 import (
 	"testing"
-
-	"github.com/goairix/gateway/internal/config"
 )
 
 func TestStaticDiscovery_GetInstances(t *testing.T) {
-	cfg := &config.StaticDiscoveryConfig{
-		Services: map[string][]config.StaticInstanceConfig{
+	cfg := &StaticConfig{
+		Services: map[string][]StaticInstance{
 			"user-svc": {
 				{Host: "127.0.0.1", Port: 8081, Weight: 1},
 				{Host: "127.0.0.1", Port: 8082, Weight: 2},
@@ -33,15 +31,17 @@ func TestStaticDiscovery_GetInstances(t *testing.T) {
 	}
 }
 
-func TestStaticDiscovery_GetInstances_NotFound(t *testing.T) {
-	cfg := &config.StaticDiscoveryConfig{
-		Services: map[string][]config.StaticInstanceConfig{},
-	}
-
-	d := NewStaticDiscovery(cfg)
-
-	_, err := d.GetInstances("unknown-svc")
-	if err == nil {
+func TestStaticDiscovery_NilAndNotFound(t *testing.T) {
+	d := NewStaticDiscovery(nil)
+	if _, err := d.GetInstances("unknown-svc"); err == nil {
 		t.Fatal("expected error for unknown service, got nil")
+	}
+}
+
+func TestServiceInstanceIPv6Address(t *testing.T) {
+	for _, host := range []string{"::1", "[::1]"} {
+		if got := (ServiceInstance{Host: host, Port: 80}).Addr(); got != "[::1]:80" {
+			t.Fatalf("host %q: %s", host, got)
+		}
 	}
 }

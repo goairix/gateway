@@ -4,6 +4,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/goairix/gateway/discovery"
+	discoveryconsul "github.com/goairix/gateway/discovery/consul"
+	discoveryetcd "github.com/goairix/gateway/discovery/etcd"
+	discoveryk8s "github.com/goairix/gateway/discovery/k8s"
+	discoverynacos "github.com/goairix/gateway/discovery/nacos"
 	etcdsource "github.com/goairix/config/source/etcd"
 )
 
@@ -305,27 +310,28 @@ type DiscoveryConfig struct {
 	Type   string                 `mapstructure:"type"`
 	Static *StaticDiscoveryConfig `mapstructure:"static,omitempty"`
 	Etcd   *EtcdConfig            `mapstructure:"etcd,omitempty"`
+	Consul *ConsulConfig          `mapstructure:"consul,omitempty"`
+	Nacos  *NacosConfig           `mapstructure:"nacos,omitempty"`
+	K8s    *K8sConfig             `mapstructure:"k8s,omitempty"`
 }
+
+// TLSConfig 客户端 TLS 配置
+type TLSConfig = discovery.TLSConfig
 
 // StaticDiscoveryConfig 静态服务发现配置
-type StaticDiscoveryConfig struct {
-	Services map[string][]StaticInstanceConfig `mapstructure:"services"`
-}
+type StaticDiscoveryConfig = discovery.StaticConfig
 
 // StaticInstanceConfig 静态服务实例配置
-type StaticInstanceConfig struct {
-	ID       string            `mapstructure:"id"` // 可选的稳定管控标识，缺省使用 host:port
-	Host     string            `mapstructure:"host"`
-	Port     int               `mapstructure:"port"`
-	Weight   int               `mapstructure:"weight"`
-	Metadata map[string]string `mapstructure:"metadata,omitempty"`
-}
+type StaticInstanceConfig = discovery.StaticInstance
 
 // EtcdConfig etcd服务发现配置
-type EtcdConfig struct {
-	Endpoints []string      `mapstructure:"endpoints"`
-	Prefix    string        `mapstructure:"prefix"`
-	Timeout   time.Duration `mapstructure:"timeout"`
-	Username  string        `mapstructure:"username"`
-	Password  string        `mapstructure:"password"`
-}
+type EtcdConfig = discoveryetcd.Config
+
+// ConsulConfig consul服务发现配置
+type ConsulConfig = discoveryconsul.Config
+
+// NacosConfig nacos服务发现配置
+type NacosConfig = discoverynacos.Config
+
+// K8sConfig kubernetes服务发现配置
+type K8sConfig = discoveryk8s.Config

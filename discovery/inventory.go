@@ -29,18 +29,25 @@ type InventoryInstance struct {
 	Status    string `json:"status"`
 }
 
-func inventoryService(name string, instances []ServiceInstance) InventoryService {
+// NewServiceInventory 构造单个服务的管理面只读清单（剔除敏感 Metadata）。
+func NewServiceInventory(name string, instances []ServiceInstance) InventoryService {
 	service := InventoryService{Name: name, Instances: make([]InventoryInstance, len(instances))}
 	for i, instance := range instances {
 		service.Instances[i] = InventoryInstance{
-			ControlID: instance.controlID(), ID: instance.ID, Host: instance.Host, Port: instance.Port, Weight: instance.Weight,
-			Version: instance.Version, Status: instance.Status,
+			ControlID: instance.EffectiveControlID(),
+			ID:        instance.ID,
+			Host:      instance.Host,
+			Port:      instance.Port,
+			Weight:    instance.Weight,
+			Version:   instance.Version,
+			Status:    instance.Status,
 		}
 	}
 	return service
 }
 
-func (inventory *Inventory) sort() {
+// SortInventory 对服务清单按服务名与实例 ID 稳定排序。
+func SortInventory(inventory *Inventory) {
 	slices.SortFunc(inventory.Services, func(a, b InventoryService) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
@@ -49,24 +56,4 @@ func (inventory *Inventory) sort() {
 			return cmp.Compare(a.ID, b.ID)
 		})
 	}
-}
-
-func (d *StaticDiscovery) Inventory() Inventory {
-	inventory := Inventory{Source: "static", Available: true, Services: make([]InventoryService, 0, len(d.instances))}
-	for name, instances := range d.instances {
-		inventory.Services = append(inventory.Services, inventoryService(name, instances))
-	}
-	inventory.sort()
-	return inventory
-}
-
-func (d *EtcdDiscovery) Inventory() Inventory {
-	d.mu.RLock()
-	inventory := Inventory{Source: "etcd", Available: d.available, Services: make([]InventoryService, 0, len(d.instances))}
-	for name, instances := range d.instances {
-		inventory.Services = append(inventory.Services, inventoryService(name, instances.all))
-	}
-	d.mu.RUnlock()
-	inventory.sort()
-	return inventory
 }

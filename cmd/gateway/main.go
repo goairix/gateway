@@ -14,8 +14,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/goairix/gateway/internal/config"
 	"github.com/goairix/gateway/discovery"
+	_ "github.com/goairix/gateway/discovery/consul"
+	_ "github.com/goairix/gateway/discovery/etcd"
+	_ "github.com/goairix/gateway/discovery/k8s"
+	_ "github.com/goairix/gateway/discovery/nacos"
+	"github.com/goairix/gateway/internal/config"
 	"github.com/goairix/gateway/internal/logger"
 	"github.com/goairix/gateway/internal/telemetry"
 	"github.com/goairix/gateway/internal/server"
@@ -126,24 +130,26 @@ func (app *application) shutdown() error {
 }
 
 func initDiscovery(cfg config.DiscoveryConfig) (discovery.Discovery, error) {
+	var raw any
 	switch cfg.Type {
 	case "static":
-		if cfg.Static == nil {
-			return nil, errors.New("缺少静态服务发现配置")
-		}
-		return discovery.NewStaticDiscovery(cfg.Static), nil
+		raw = cfg.Static
 	case "etcd":
-		if cfg.Etcd == nil {
-			return nil, errors.New("缺少 etcd 服务发现配置")
-		}
-		disc, err := discovery.NewEtcdDiscovery(cfg.Etcd)
-		if err != nil {
-			return nil, fmt.Errorf("初始化 etcd 服务发现: %w", err)
-		}
-		return disc, nil
+		raw = cfg.Etcd
+	case "consul":
+		raw = cfg.Consul
+	case "nacos":
+		raw = cfg.Nacos
+	case "k8s":
+		raw = cfg.K8s
 	default:
 		return nil, fmt.Errorf("不支持的服务发现类型 %q", cfg.Type)
 	}
+	disc, err := discovery.Open(cfg.Type, raw)
+	if err != nil {
+		return nil, fmt.Errorf("初始化 %s 服务发现: %w", cfg.Type, err)
+	}
+	return disc, nil
 }
 
 // printStartupInfo 打印启动摘要

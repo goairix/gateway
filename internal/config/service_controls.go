@@ -2,22 +2,14 @@ package config
 
 import (
 	"fmt"
-	"net"
-	"strconv"
 	"strings"
+
+	"github.com/goairix/gateway/discovery"
 )
 
-type ServiceControl struct {
-	Service   string            `json:"service" mapstructure:"service"`
-	Paused    bool              `json:"paused" mapstructure:"paused"`
-	Instances []InstanceControl `json:"instances" mapstructure:"instances"`
-}
+type ServiceControl = discovery.ServiceControl
 
-type InstanceControl struct {
-	ID      string `json:"id" mapstructure:"id"`
-	Offline bool   `json:"offline" mapstructure:"offline"`
-	Weight  *int   `json:"weight,omitempty" mapstructure:"weight"`
-}
+type InstanceControl = discovery.InstanceControl
 
 func ValidateServiceControls(controls []ServiceControl) error {
 	services := make(map[string]bool, len(controls))
@@ -40,15 +32,7 @@ func ValidateServiceControls(controls []ServiceControl) error {
 	return nil
 }
 
-// ControlID stays stable when nodes list the same static endpoints in different orders.
-func (inst StaticInstanceConfig) ControlID() string {
-	if inst.ID != "" {
-		return inst.ID
-	}
-	return net.JoinHostPort(inst.Host, strconv.Itoa(inst.Port))
-}
-
-func (d *StaticDiscoveryConfig) validateControlIDs() error {
+func validateStaticControlIDs(d *StaticDiscoveryConfig) error {
 	if d == nil {
 		return nil
 	}

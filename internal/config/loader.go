@@ -82,7 +82,7 @@ func decodeSettings(v *viper.Viper, fullDocument bool) (*Config, error) {
 		return nil, fmt.Errorf("解析网关配置失败: %w", err)
 	}
 	if cfg.Discovery.Type == "static" {
-		if err := cfg.Discovery.Static.validateControlIDs(); err != nil {
+		if err := validateStaticControlIDs(cfg.Discovery.Static); err != nil {
 			return nil, err
 		}
 	}
