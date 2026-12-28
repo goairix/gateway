@@ -41,7 +41,8 @@ type Discovery struct {
 	done      chan struct{}
 	stopMu    sync.Once
 
-	cache *discovery.Cache
+	cache     *discovery.Cache
+	cacheOnce sync.Once
 }
 
 // New 创建 Kubernetes EndpointSlice 服务发现并等待初始缓存同步完成。
@@ -109,9 +110,11 @@ func startDiscovery(b *registryk8s.Backend, cfg *Config) (*Discovery, error) {
 }
 
 func (d *Discovery) ensureCache() *discovery.Cache {
-	if d.cache == nil {
-		d.cache = discovery.NewCache("k8s")
-	}
+	d.cacheOnce.Do(func() {
+		if d.cache == nil {
+			d.cache = discovery.NewCache("k8s")
+		}
+	})
 	return d.cache
 }
 
@@ -168,7 +171,7 @@ func (d *Discovery) apply(snapshot registry.Snapshot) {
 	}
 
 	for svc, nsSet := range bareNamespaces {
-		if len(nsSet) == 1 {
+		if len(nsSet) == 1 && (d.backend == nil || !d.backend.IsBareNameAmbiguous(svc)) {
 			grouped[svc] = bareInstances[svc]
 		}
 	}

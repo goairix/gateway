@@ -35,7 +35,8 @@ type Discovery struct {
 	done    chan struct{}
 	stopMu  sync.Once
 
-	cache *discovery.Cache
+	cache     *discovery.Cache
+	cacheOnce sync.Once
 }
 
 // New 创建 Consul 服务发现实例并完成首次全量同步。
@@ -96,9 +97,11 @@ func New(cfg *Config) (*Discovery, error) {
 }
 
 func (d *Discovery) ensureCache() *discovery.Cache {
-	if d.cache == nil {
-		d.cache = discovery.NewCache("consul")
-	}
+	d.cacheOnce.Do(func() {
+		if d.cache == nil {
+			d.cache = discovery.NewCache("consul")
+		}
+	})
 	return d.cache
 }
 

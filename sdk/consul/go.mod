@@ -1,6 +1,6 @@
 module github.com/goairix/gateway/sdk/consul
 
-go 1.26.10
+go 1.26.11
 
 require (
 	github.com/goairix/gateway/sdk v0.4.0

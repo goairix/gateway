@@ -36,7 +36,8 @@ type Discovery struct {
 	done    chan struct{}
 	stopMu  sync.Once
 
-	cache *discovery.Cache
+	cache     *discovery.Cache
+	cacheOnce sync.Once
 }
 
 // New 创建 Nacos 服务发现实例并完成首次同步与订阅。
@@ -112,9 +113,11 @@ func startDiscovery(b *registrynacos.Backend, cfg *Config) (*Discovery, error) {
 }
 
 func (d *Discovery) ensureCache() *discovery.Cache {
-	if d.cache == nil {
-		d.cache = discovery.NewCache("nacos")
-	}
+	d.cacheOnce.Do(func() {
+		if d.cache == nil {
+			d.cache = discovery.NewCache("nacos")
+		}
+	})
 	return d.cache
 }
 

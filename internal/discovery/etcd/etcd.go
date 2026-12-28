@@ -36,7 +36,8 @@ type Discovery struct {
 	done    chan struct{}
 	stopMu  sync.Once
 
-	cache *discovery.Cache
+	cache     *discovery.Cache
+	cacheOnce sync.Once
 }
 
 // New 订阅整个 HTTP 命名空间，首次加载失败时返回错误。
@@ -88,9 +89,11 @@ func New(cfg *Config) (*Discovery, error) {
 }
 
 func (d *Discovery) ensureCache() *discovery.Cache {
-	if d.cache == nil {
-		d.cache = discovery.NewCache("etcd")
-	}
+	d.cacheOnce.Do(func() {
+		if d.cache == nil {
+			d.cache = discovery.NewCache("etcd")
+		}
+	})
 	return d.cache
 }
 
@@ -173,6 +176,9 @@ func (d *Discovery) Stop() error {
 func (d *Discovery) Ping(ctx context.Context) error {
 	if d.backend == nil {
 		return errors.New("etcd backend not initialized")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()

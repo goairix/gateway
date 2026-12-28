@@ -1,6 +1,6 @@
 module github.com/goairix/gateway/sdk/nacos
 
-go 1.26.0
+go 1.26.11
 
 require (
 	github.com/goairix/gateway/sdk v0.4.0

@@ -3,7 +3,6 @@ package k8s
 import (
 	"context"
 	"fmt"
-	"maps"
 	"net"
 	"strconv"
 	"strings"
@@ -84,11 +83,17 @@ var (
 )
 
 type watchEntry struct {
+	name        string
 	set         *sdk.InstanceSet
-	sub         registry.Subscription
+	ready       chan struct{}
 	done        chan struct{}
+	cancel      context.CancelFunc
 	pinned      bool
 	subscribers int
+
+	mu     sync.RWMutex
+	loaded bool
+	err    error
 }
 
 // Registry 基于 github.com/goairix/registry/backend/k8s 实现 gateway SDK 的只读服务发现。
@@ -99,12 +104,14 @@ type Registry struct {
 	backend   *registryk8s.Backend
 	namespace string
 
+	ctx      context.Context
+	cancel   context.CancelFunc
 	mu       sync.RWMutex
-	watchMu  sync.Mutex
 	watches  map[string]*watchEntry
 	closed   bool
 	stopOnce sync.Once
 	closeErr error
+	wg       sync.WaitGroup
 }
 
 // NewRegistry 创建 Kubernetes EndpointSlice 服务发现客户端。
@@ -119,11 +126,7 @@ func NewRegistry(opts ...Option) (*Registry, error) {
 	if err != nil {
 		return nil, fmt.Errorf("初始化 kubernetes 后端失败: %w", err)
 	}
-	return &Registry{
-		backend:   b,
-		namespace: o.namespace,
-		watches:   make(map[string]*watchEntry),
-	}, nil
+	return newRegistry(b, o.namespace), nil
 }
 
 // NewWithClient 使用外部提供的 kubernetes.Interface 创建服务发现客户端（便于测试与自定义配置）。
@@ -138,11 +141,18 @@ func NewWithClient(client kubernetes.Interface, opts ...Option) (*Registry, erro
 	if err != nil {
 		return nil, fmt.Errorf("初始化 kubernetes 后端失败: %w", err)
 	}
+	return newRegistry(b, o.namespace), nil
+}
+
+func newRegistry(b *registryk8s.Backend, namespace string) *Registry {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Registry{
 		backend:   b,
-		namespace: o.namespace,
+		namespace: namespace,
+		ctx:       ctx,
+		cancel:    cancel,
 		watches:   make(map[string]*watchEntry),
-	}, nil
+	}
 }
 
 func toRegistryConfig(o *options) registryk8s.Config {
@@ -173,19 +183,29 @@ func (r *Registry) SetStatus(context.Context, sdk.ServiceInstance, string) error
 
 // GetInstances 返回按服务名持续同步更新的动态实例集。
 func (r *Registry) GetInstances(ctx context.Context, serviceName string) (*sdk.InstanceSet, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r.mu.RLock()
+	w := r.watches[serviceName]
+	pinned := !r.closed && w != nil && w.pinned
+	r.mu.RUnlock()
+	if pinned {
+		return w.wait(ctx)
+	}
 	set, _, err := r.acquireWatch(ctx, serviceName, true)
 	return set, err
 }
 
 // SubscribeInstances 返回动态实例集与释放回调；引用计数归零且未被 GetInstances 固定时释放订阅。
 func (r *Registry) SubscribeInstances(ctx context.Context, serviceName string) (*sdk.InstanceSet, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return r.acquireWatch(ctx, serviceName, false)
 }
 
 func (r *Registry) acquireWatch(ctx context.Context, serviceName string, pin bool) (*sdk.InstanceSet, func(), error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -193,85 +213,114 @@ func (r *Registry) acquireWatch(ctx context.Context, serviceName string, pin boo
 		return sdk.NewInstanceSet(nil), func() {}, nil
 	}
 
-	r.watchMu.Lock()
-	defer r.watchMu.Unlock()
-
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		return nil, nil, context.Canceled
 	}
-	if w := r.watches[serviceName]; w != nil {
-		if pin {
-			w.pinned = true
-			r.mu.Unlock()
-			return w.set, nil, nil
+	w := r.watches[serviceName]
+	if w == nil {
+		wCtx, wCancel := context.WithCancel(r.ctx)
+		w = &watchEntry{
+			name:   serviceName,
+			set:    sdk.NewInstanceSet(nil),
+			ready:  make(chan struct{}),
+			done:   make(chan struct{}),
+			cancel: wCancel,
 		}
-		w.subscribers++
-		r.mu.Unlock()
-		return w.set, r.makeRelease(serviceName, w), nil
+		r.watches[serviceName] = w
+		r.wg.Add(1)
+		go r.watchLoop(wCtx, w)
 	}
+	if pin {
+		w.pinned = true
+		r.mu.Unlock()
+		set, err := w.wait(ctx)
+		return set, nil, err
+	}
+	w.subscribers++
 	r.mu.Unlock()
+
+	release := sync.OnceFunc(func() {
+		r.mu.Lock()
+		w.subscribers--
+		shouldStop := w.subscribers == 0 && !w.pinned && r.watches[serviceName] == w
+		if shouldStop {
+			delete(r.watches, serviceName)
+			w.cancel()
+		}
+		r.mu.Unlock()
+		if shouldStop {
+			<-w.done
+		}
+	})
+	set, err := w.wait(ctx)
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	return set, release, nil
+}
+
+func (w *watchEntry) wait(ctx context.Context) (*sdk.InstanceSet, error) {
+	select {
+	case <-w.ready:
+	case <-ctx.Done():
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if !w.loaded && w.err != nil {
+		return nil, w.err
+	}
+	return w.set, nil
+}
+
+func (r *Registry) watchLoop(ctx context.Context, w *watchEntry) {
+	defer r.wg.Done()
+	defer close(w.done)
 
 	sub, err := r.backend.Subscribe(ctx, registry.Scope{
 		Namespace: r.namespace,
 		Protocol:  registry.HTTP,
-		Name:      serviceName,
+		Name:      w.name,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("订阅 kubernetes 服务 %q 失败: %w", serviceName, err)
+		w.mu.Lock()
+		w.err = fmt.Errorf("订阅 kubernetes 服务 %q 失败: %w", w.name, err)
+		w.mu.Unlock()
+		close(w.ready)
+		r.mu.Lock()
+		if r.watches[w.name] == w {
+			delete(r.watches, w.name)
+		}
+		r.mu.Unlock()
+		return
 	}
+	defer sub.Close()
 
-	set := sdk.NewInstanceSet(convertSnapshot(sub.Initial()))
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for snap := range sub.Updates() {
+	w.set.Update(convertSnapshot(sub.Initial()))
+	w.mu.Lock()
+	w.loaded = true
+	w.mu.Unlock()
+	close(w.ready)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case snap, ok := <-sub.Updates():
+			if !ok {
+				return
+			}
 			if snap.Err != nil && snap.Instances == nil {
 				continue
 			}
-			set.Update(convertSnapshot(snap))
+			w.set.Update(convertSnapshot(snap))
 		}
-	}()
-
-	w := &watchEntry{set: set, sub: sub, done: done, pinned: pin}
-	if !pin {
-		w.subscribers = 1
 	}
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		sub.Close()
-		<-done
-		return nil, nil, context.Canceled
-	}
-	r.watches[serviceName] = w
-	r.mu.Unlock()
-
-	if pin {
-		return set, nil, nil
-	}
-	return set, r.makeRelease(serviceName, w), nil
-}
-
-func (r *Registry) makeRelease(serviceName string, w *watchEntry) func() {
-	return sync.OnceFunc(func() {
-		r.watchMu.Lock()
-		defer r.watchMu.Unlock()
-
-		r.mu.Lock()
-		w.subscribers--
-		shouldClose := w.subscribers == 0 && !w.pinned && r.watches[serviceName] == w
-		if shouldClose {
-			delete(r.watches, serviceName)
-		}
-		r.mu.Unlock()
-
-		if shouldClose {
-			w.sub.Close()
-			<-w.done
-		}
-	})
 }
 
 func convertSnapshot(s registry.Snapshot) []sdk.ServiceInstance {
@@ -299,28 +348,22 @@ func convertSnapshot(s registry.Snapshot) []sdk.ServiceInstance {
 			Weight:   v.Weight,
 			Version:  v.Version,
 			Status:   sdk.StatusUp,
-			Metadata: maps.Clone(v.Metadata),
+			Metadata: v.Metadata,
 		})
 	}
 	return result
 }
 
-// Close 停止 Informer 并释放所有订阅资源。
+// Close 停止 Informer，等待所有订阅协程退出后释放资源。
 func (r *Registry) Close() error {
 	r.stopOnce.Do(func() {
 		r.mu.Lock()
 		r.closed = true
-		watches := make([]*watchEntry, 0, len(r.watches))
-		for _, w := range r.watches {
-			watches = append(watches, w)
-		}
+		r.cancel()
 		r.watches = nil
 		r.mu.Unlock()
 
-		for _, w := range watches {
-			w.sub.Close()
-			<-w.done
-		}
+		r.wg.Wait()
 		r.closeErr = r.backend.Close()
 	})
 	return r.closeErr

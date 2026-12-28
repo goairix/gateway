@@ -158,4 +158,17 @@ func TestK8sDiscovery_AllNamespacePreventsCrossTenantHijack(t *testing.T) {
 	if err != nil || len(authInsts) != 1 || authInsts[0].Host != "10.0.2.2" {
 		t.Fatalf("unique bare auth=%+v err=%v", authInsts, err)
 	}
+
+	// Scale prod/payment down to 0 endpoints (empty Ports/Endpoints): bare "payment" must STILL be blocked
+	// so traffic cannot be hijacked into sandbox/payment.
+	prodSlice.Ports = nil
+	prodSlice.Endpoints = nil
+	prodSlice.ResourceVersion = "2"
+	if _, err := client.DiscoveryV1().EndpointSlices("prod").Update(context.Background(), prodSlice, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if _, err := d.GetInstances("payment"); err == nil {
+		t.Fatal("bare 'payment' must stay blocked even when prod/payment scales to 0")
+	}
 }
