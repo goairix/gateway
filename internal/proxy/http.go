@@ -77,6 +77,20 @@ func (p *HTTPProxy) CircuitBreakerSnapshots() []BreakerSnapshot {
 	return p.breakers.Snapshot()
 }
 
+// ResetTLSTransports 在配置热更新时清空并关闭旧 TLS 连接池，确保证书轮换生效且不泄漏空闲连接。
+func (p *HTTPProxy) ResetTLSTransports() {
+	if p == nil {
+		return
+	}
+	p.tlsMu.Lock()
+	old := p.tlsTransports
+	p.tlsTransports = make(map[discovery.TLSConfig]*http.Transport)
+	p.tlsMu.Unlock()
+	for _, tr := range old {
+		tr.CloseIdleConnections()
+	}
+}
+
 func (p *HTTPProxy) transportFor(tlsCfg *discovery.TLSConfig) (*http.Transport, string, error) {
 	if tlsCfg == nil || (!tlsCfg.Enabled && tlsCfg.CAFile == "" && tlsCfg.CertFile == "" && tlsCfg.KeyFile == "" && tlsCfg.ServerName == "" && !tlsCfg.InsecureSkipVerify) {
 		return p.transport, "http", nil
@@ -134,7 +148,7 @@ func (p *HTTPProxy) forward(
 	retryCount := 0
 	var retryConditions []string
 	var cbCfg *config.CircuitBreakerConfig
-	serviceName := instance.Name
+	serviceName := ""
 	if route != nil {
 		if route.Retry.Count > 0 && len(route.Retry.Conditions) > 0 && isIdempotent(r.Method) {
 			retryCount = route.Retry.Count
@@ -143,29 +157,42 @@ func (p *HTTPProxy) forward(
 		if route.CircuitBreaker != nil && route.CircuitBreaker.Enabled {
 			cbCfg = route.CircuitBreaker
 		}
-		if serviceName == "" {
-			serviceName = route.Service
-		}
+		serviceName = route.Service
+	}
+	if resolved, ok := r.Context().Value(resolvedServiceKey{}).(string); ok && resolved != "" {
+		serviceName = resolved
+	}
+	if serviceName == "" {
+		serviceName = instance.Name
 	}
 
-	// 若开启重试且方法可能带请求体（如 PUT），小请求体提前缓冲以便安全重放；超大请求体则放弃重试防止 OOM。
+	// 若开启重试且方法可能带请求体（如 PUT），小请求体提前缓冲以便安全重放；
+	// 超大请求体无损拼回未读流并禁用重试，严防静默截断或 OOM。
 	var replayBody []byte
 	if retryCount > 0 && r.Body != nil && r.Body != http.NoBody && r.Method == http.MethodPut {
-		data, readErr := io.ReadAll(io.LimitReader(r.Body, maxRetryBodyBytes+1))
-		_ = r.Body.Close()
+		origBody := r.Body
+		data, readErr := io.ReadAll(io.LimitReader(origBody, maxRetryBodyBytes+1))
 		if readErr != nil {
+			_ = origBody.Close()
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		if int64(len(data)) <= maxRetryBodyBytes {
+			_ = origBody.Close()
 			replayBody = data
 			r.Body = io.NopCloser(bytes.NewReader(replayBody))
 			r.GetBody = func() (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader(replayBody)), nil
 			}
 		} else {
-			// 超过缓冲上限，拼回已读数据并禁用重试
-			r.Body = io.NopCloser(bytes.NewReader(data))
+			// 超过缓冲上限，无损拼回已读前缀与原底层流，并禁用重试
+			r.Body = struct {
+				io.Reader
+				io.Closer
+			}{
+				Reader: io.MultiReader(bytes.NewReader(data), origBody),
+				Closer: origBody,
+			}
 			retryCount = 0
 		}
 	}
@@ -243,13 +270,15 @@ func (rt *resilientRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
-			if req.Context().Err() != nil {
+			if ctxErr := req.Context().Err(); ctxErr != nil {
+				lastErr = ctxErr
 				break
 			}
 			// 若可重放请求体，为本次重试重置 Body。
 			if req.GetBody != nil {
 				bodyCopy, err := req.GetBody()
 				if err != nil {
+					lastErr = err
 					break
 				}
 				req.Body = bodyCopy
@@ -273,7 +302,7 @@ func (rt *resilientRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 				if release != nil {
 					release()
 				}
-				return lastResp, lastErr
+				return nil, req.Context().Err()
 			case <-timer.C:
 			}
 		}
@@ -282,7 +311,7 @@ func (rt *resilientRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 
 		var cb *CircuitBreaker
 		if rt.cbCfg != nil && rt.breakers != nil {
-			cb = rt.breakers.Get(rt.service, current.ID, rt.cbCfg.Threshold, rt.cbCfg.Timeout)
+			cb = rt.breakers.Get(rt.service, current.EffectiveControlID(), rt.cbCfg.Threshold, rt.cbCfg.Timeout)
 			if err := cb.Allow(); err != nil {
 				lastErr = err
 				// 当前实例已熔断，若有其他可用实例则尝试切换；否则直接返回 ErrCircuitOpen。
@@ -292,7 +321,7 @@ func (rt *resilientRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 				if rt.selectNext != nil && maxAttempts == 1 {
 					// 未开启重试但开启熔断时，允许故障转移一次寻找健康实例。
 					if altInst, altRelease, selErr := rt.selectNext(tried); selErr == nil && altInst != nil {
-						altCB := rt.breakers.Get(rt.service, altInst.ID, rt.cbCfg.Threshold, rt.cbCfg.Timeout)
+						altCB := rt.breakers.Get(rt.service, altInst.EffectiveControlID(), rt.cbCfg.Threshold, rt.cbCfg.Timeout)
 						if altCB.Allow() == nil {
 							if release != nil {
 								release()
@@ -323,18 +352,10 @@ func (rt *resilientRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 		attemptReq.URL.Host = current.Addr()
 		attemptReq.Host = current.Addr()
 
-		resp, err := rt.base.RoundTrip(attemptReq)
+		resp, err := rt.doAttempt(attemptReq, cb)
 		statusCode := 0
 		if resp != nil {
 			statusCode = resp.StatusCode
-		}
-
-		if cb != nil {
-			if err != nil || statusCode >= 500 {
-				cb.RecordFailure()
-			} else {
-				cb.RecordSuccess()
-			}
 		}
 
 		if attempt < maxAttempts-1 && ShouldRetry(req.Method, statusCode, err, rt.retryConditions) && req.Context().Err() == nil {
@@ -344,6 +365,9 @@ func (rt *resilientRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 			}
 			lastResp = nil
 			lastErr = err
+			if lastErr == nil {
+				lastErr = errors.New("upstream returned retryable status")
+			}
 			continue
 		}
 
@@ -356,5 +380,38 @@ func (rt *resilientRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 	if release != nil {
 		release()
 	}
+	if lastResp == nil && lastErr == nil {
+		lastErr = errors.New("upstream request aborted before response")
+	}
 	return lastResp, lastErr
+}
+
+func (rt *resilientRoundTripper) doAttempt(req *http.Request, cb *CircuitBreaker) (*http.Response, error) {
+	recorded := false
+	if cb != nil {
+		defer func() {
+			if !recorded {
+				cb.ReleaseProbe()
+			}
+		}()
+	}
+	resp, err := rt.base.RoundTrip(req)
+	statusCode := 0
+	if resp != nil {
+		statusCode = resp.StatusCode
+	}
+	if cb != nil {
+		// 客户端主动断连（context.Canceled）不计入上游故障，防止恶意断连触发熔断 DoS。
+		if errors.Is(err, context.Canceled) && errors.Is(req.Context().Err(), context.Canceled) {
+			cb.ReleaseProbe()
+			recorded = true
+		} else if err != nil || statusCode >= 500 {
+			cb.RecordFailure()
+			recorded = true
+		} else {
+			cb.RecordSuccess()
+			recorded = true
+		}
+	}
+	return resp, err
 }

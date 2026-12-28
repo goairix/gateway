@@ -6,8 +6,10 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,9 +24,23 @@ const (
 	defaultMirrorMaxBodySize   = 1 << 20 // 1 MiB
 )
 
+var mirrorHopByHopHeaders = []string{
+	"Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
+	"Expect",
+	"Content-Length",
+}
+
 // Mirrorer 异步旁路流量镜像器，使用独立超时、并发信号量与有界请求体缓冲，绝不阻塞主链路。
 type Mirrorer struct {
 	transport *http.Transport
+	baseCtx   context.Context
 	sem       chan struct{}
 	timeout   time.Duration
 	maxBody   int64
@@ -33,6 +49,17 @@ type Mirrorer struct {
 
 // NewMirrorer 创建流量镜像器。
 func NewMirrorer(cfg config.MirrorConfig) *Mirrorer {
+	return NewMirrorerWithContext(context.Background(), cfg, nil)
+}
+
+// NewMirrorerWithContext 创建绑定生命周期与可选自定义传输层的流量镜像器。
+func NewMirrorerWithContext(baseCtx context.Context, cfg config.MirrorConfig, transport *http.Transport) *Mirrorer {
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if transport == nil {
+		transport = defaultHTTPTransport
+	}
 	maxConc := cfg.MaxConcurrent
 	if maxConc <= 0 {
 		maxConc = defaultMirrorMaxConcurrent
@@ -46,7 +73,8 @@ func NewMirrorer(cfg config.MirrorConfig) *Mirrorer {
 		maxBody = defaultMirrorMaxBodySize
 	}
 	return &Mirrorer{
-		transport: defaultHTTPTransport,
+		transport: transport,
+		baseCtx:   baseCtx,
 		sem:       make(chan struct{}, maxConc),
 		timeout:   timeout,
 		maxBody:   maxBody,
@@ -56,6 +84,19 @@ func NewMirrorer(cfg config.MirrorConfig) *Mirrorer {
 // Wait 等待所有在途异步镜像请求结束（供测试或优雅停机使用）。
 func (m *Mirrorer) Wait() {
 	m.wg.Wait()
+}
+
+// WaitContext 在给定超时内等待在途异步镜像请求完成。
+func (m *Mirrorer) WaitContext(ctx context.Context) {
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 // MaybeMirror 按采样比例异步复制请求发送至影子实例；不会修改主响应，也不会阻塞主链路。
@@ -83,14 +124,10 @@ func (m *Mirrorer) MaybeMirror(r *http.Request, route *config.RouteConfig, targe
 
 	var bodyCopy []byte
 	if r.Body != nil && r.Body != http.NoBody {
-		data, err := io.ReadAll(io.LimitReader(r.Body, m.maxBody+1))
+		origBody := r.Body
+		data, err := io.ReadAll(io.LimitReader(origBody, m.maxBody+1))
 		if err != nil {
-			<-m.sem
-			return
-		}
-		if int64(len(data)) > m.maxBody {
-			// 超出镜像请求体缓冲上限，把已读字节无缝拼回主请求体并放弃镜像。
-			origBody := r.Body
+			// 读取异常时把已读字节与原流拼回主请求体（不吞错误也不截断），并放弃镜像。
 			r.Body = struct {
 				io.Reader
 				io.Closer
@@ -101,13 +138,25 @@ func (m *Mirrorer) MaybeMirror(r *http.Request, route *config.RouteConfig, targe
 			<-m.sem
 			return
 		}
-		_ = r.Body.Close()
+		if int64(len(data)) > m.maxBody {
+			// 超出镜像请求体缓冲上限，把已读字节无缝拼回主请求体并放弃镜像。
+			r.Body = struct {
+				io.Reader
+				io.Closer
+			}{
+				Reader: io.MultiReader(bytes.NewReader(data), origBody),
+				Closer: origBody,
+			}
+			<-m.sem
+			return
+		}
+		_ = origBody.Close()
 		bodyCopy = data
 		r.Body = io.NopCloser(bytes.NewReader(data))
 	}
 
 	scheme := "http"
-	if target.Metadata["scheme"] == "https" {
+	if (route.UpstreamTLS != nil && route.UpstreamTLS.Enabled) || target.Metadata["scheme"] == "https" {
 		scheme = "https"
 	}
 	outURL := *r.URL
@@ -117,8 +166,7 @@ func (m *Mirrorer) MaybeMirror(r *http.Request, route *config.RouteConfig, targe
 		router.StripPathPrefix(&outURL, route.Prefix)
 	}
 
-	headers := r.Header.Clone()
-	headers.Set("X-Gateway-Mirror", "true")
+	headers := sanitizeMirrorHeaders(r)
 	method := r.Method
 
 	m.wg.Add(1)
@@ -126,7 +174,7 @@ func (m *Mirrorer) MaybeMirror(r *http.Request, route *config.RouteConfig, targe
 		defer m.wg.Done()
 		defer func() { <-m.sem }()
 
-		ctx, cancel := context.WithTimeout(context.Background(), m.timeout)
+		ctx, cancel := context.WithTimeout(m.baseCtx, m.timeout)
 		defer cancel()
 
 		var bodyReader io.Reader
@@ -151,4 +199,36 @@ func (m *Mirrorer) MaybeMirror(r *http.Request, route *config.RouteConfig, targe
 			_ = resp.Body.Close()
 		}
 	}(outURL, headers, bodyCopy)
+}
+
+func sanitizeMirrorHeaders(r *http.Request) http.Header {
+	headers := r.Header.Clone()
+	// 清除 Connection 声明的自定义逐跳头与标准逐跳头，避免污染影子请求传输层
+	for _, connVal := range headers.Values("Connection") {
+		for _, field := range strings.Split(connVal, ",") {
+			if f := strings.TrimSpace(field); f != "" {
+				headers.Del(f)
+			}
+		}
+	}
+	for _, h := range mirrorHopByHopHeaders {
+		headers.Del(h)
+	}
+	// 清除不可信客户端伪造的 X-Forwarded-* 并写入真实来源信息
+	headers.Del("X-Forwarded-For")
+	headers.Del("X-Forwarded-Host")
+	headers.Del("X-Forwarded-Proto")
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
+		headers.Set("X-Forwarded-For", host)
+	}
+	if r.Host != "" {
+		headers.Set("X-Forwarded-Host", r.Host)
+	}
+	if r.TLS != nil {
+		headers.Set("X-Forwarded-Proto", "https")
+	} else {
+		headers.Set("X-Forwarded-Proto", "http")
+	}
+	headers.Set("X-Gateway-Mirror", "true")
+	return headers
 }

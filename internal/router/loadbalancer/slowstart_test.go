@@ -7,29 +7,29 @@ import (
 	"github.com/goairix/gateway/discovery"
 )
 
-func TestApplySlowStartLinearRamp(t *testing.T) {
+func TestApplySlowStartLinearRampAndDefaultWeight(t *testing.T) {
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 	window := 60 * time.Second
 
 	snap := discovery.ViewInstances([]discovery.ServiceInstance{
-		{ID: "warm", Weight: 100, RegisteredAt: now.Add(-120 * time.Second).Format(time.RFC3339)},
-		{ID: "brand-new", Weight: 100, RegisteredAt: now.Format(time.RFC3339)},
-		{ID: "half-way", Weight: 100, RegisteredAt: now.Add(-30 * time.Second).Format(time.RFC3339Nano)},
-		{ID: "no-timestamp", Weight: 100},
+		{ID: "warm", Weight: 1, RegisteredAt: now.Add(-120 * time.Second).Format(time.RFC3339)},
+		{ID: "brand-new", Weight: 1, RegisteredAt: now.Format(time.RFC3339)},
+		{ID: "half-way", Weight: 1, RegisteredAt: now.Add(-30 * time.Second).Format(time.RFC3339Nano)},
+		{ID: "no-timestamp", Weight: 2},
 	})
 
 	got := ApplySlowStart(snap, window, now)
 	if got.Weight(0) != 100 {
-		t.Fatalf("warm instance weight=%d, want 100", got.Weight(0))
+		t.Fatalf("warm default-weight instance weight=%d, want 100", got.Weight(0))
 	}
 	if got.Weight(1) != 10 {
-		t.Fatalf("brand-new instance weight=%d, want 10", got.Weight(1))
+		t.Fatalf("brand-new default-weight instance weight=%d, want 10", got.Weight(1))
 	}
 	if got.Weight(2) != 55 {
-		t.Fatalf("half-way instance weight=%d, want 55", got.Weight(2))
+		t.Fatalf("half-way default-weight instance weight=%d, want 55", got.Weight(2))
 	}
-	if got.Weight(3) != 100 {
-		t.Fatalf("instance without RegisteredAt weight=%d, want 100", got.Weight(3))
+	if got.Weight(3) != 200 {
+		t.Fatalf("warm weight=2 instance weight=%d, want 200", got.Weight(3))
 	}
 }
 

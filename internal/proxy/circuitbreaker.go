@@ -10,6 +10,12 @@ import (
 	"github.com/goairix/gateway/internal/metrics"
 )
 
+const (
+	breakerMaxEntries    = 4096
+	breakerIdleEvictTTL  = 10 * time.Minute
+	breakerPruneInterval = 2 * time.Minute
+)
+
 // CircuitState 熔断器状态
 type CircuitState int
 
@@ -42,6 +48,7 @@ type CircuitBreaker struct {
 	threshold   int           // 触发熔断的失败次数阈值
 	timeout     time.Duration // 从打开到半开的等待时间
 	lastFailure time.Time
+	lastAccess  time.Time
 	probing     bool // 半开状态下是否已有探测请求在进行
 	onChange    func(CircuitState)
 }
@@ -55,15 +62,31 @@ func NewCircuitBreaker(threshold int, timeout time.Duration) *CircuitBreaker {
 		timeout = 30 * time.Second
 	}
 	return &CircuitBreaker{
-		state:     StateClosed,
-		threshold: threshold,
-		timeout:   timeout,
+		state:      StateClosed,
+		threshold:  threshold,
+		timeout:    timeout,
+		lastAccess: time.Now(),
 	}
+}
+
+// UpdateConfig 支持热更新时动态调整已有熔断器的阈值与超时参数。
+func (cb *CircuitBreaker) UpdateConfig(threshold int, timeout time.Duration) {
+	if threshold <= 0 {
+		threshold = 5
+	}
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	cb.mu.Lock()
+	cb.threshold = threshold
+	cb.timeout = timeout
+	cb.mu.Unlock()
 }
 
 // Allow 检查是否允许请求通过
 func (cb *CircuitBreaker) Allow() error {
 	cb.mu.Lock()
+	cb.lastAccess = time.Now()
 	var changed bool
 	var newState CircuitState
 	switch cb.state {
@@ -97,9 +120,19 @@ func (cb *CircuitBreaker) Allow() error {
 	return nil
 }
 
+// ReleaseProbe 在半开探测请求因客户端取消或 panic 中止（未调用 RecordSuccess/RecordFailure）时释放探测锁，避免永久卡死。
+func (cb *CircuitBreaker) ReleaseProbe() {
+	cb.mu.Lock()
+	if cb.state == StateHalfOpen && cb.probing {
+		cb.probing = false
+	}
+	cb.mu.Unlock()
+}
+
 // RecordSuccess 记录请求成功，重置熔断器
 func (cb *CircuitBreaker) RecordSuccess() {
 	cb.mu.Lock()
+	cb.lastAccess = time.Now()
 	changed := cb.state != StateClosed
 	cb.failures = 0
 	cb.probing = false
@@ -113,8 +146,10 @@ func (cb *CircuitBreaker) RecordSuccess() {
 // RecordFailure 记录请求失败
 func (cb *CircuitBreaker) RecordFailure() {
 	cb.mu.Lock()
+	now := time.Now()
+	cb.lastAccess = now
 	cb.failures++
-	cb.lastFailure = time.Now()
+	cb.lastFailure = now
 	cb.probing = false
 	var changed bool
 	if cb.state == StateHalfOpen || cb.failures >= cb.threshold {
@@ -139,32 +174,47 @@ type breakerKey struct {
 	instanceID string
 }
 
-// BreakerPool 维护按 (service, instanceID) 维度的熔断器池，并将状态迁移上报到指标系统。
+// BreakerPool 维护按 (service, instanceID) 维度的有界熔断器池，支持热更新参数同步与空闲清理。
 type BreakerPool struct {
-	mu       sync.RWMutex
-	breakers map[breakerKey]*CircuitBreaker
+	mu        sync.RWMutex
+	breakers  map[breakerKey]*CircuitBreaker
+	nextPrune time.Time
 }
 
 // NewBreakerPool 创建熔断器池。
 func NewBreakerPool() *BreakerPool {
-	return &BreakerPool{breakers: make(map[breakerKey]*CircuitBreaker)}
+	return &BreakerPool{
+		breakers:  make(map[breakerKey]*CircuitBreaker),
+		nextPrune: time.Now().Add(breakerPruneInterval),
+	}
 }
 
-// Get 获取或创建指定服务实例对应的熔断器。
+// Get 获取或创建指定服务实例对应的熔断器，并在配置热更新后同步最新阈值与超时。
 func (p *BreakerPool) Get(service, instanceID string, threshold int, timeout time.Duration) *CircuitBreaker {
 	key := breakerKey{service: service, instanceID: instanceID}
 	p.mu.RLock()
 	cb := p.breakers[key]
 	p.mu.RUnlock()
 	if cb != nil {
+		cb.UpdateConfig(threshold, timeout)
 		return cb
 	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if cb = p.breakers[key]; cb != nil {
+		cb.UpdateConfig(threshold, timeout)
 		return cb
 	}
+
+	now := time.Now()
+	if !now.Before(p.nextPrune) || len(p.breakers) >= breakerMaxEntries {
+		p.pruneLocked(now)
+	}
+	if len(p.breakers) >= breakerMaxEntries {
+		p.evictOldestClosedLocked()
+	}
+
 	cb = NewCircuitBreaker(threshold, timeout)
 	cb.onChange = func(state CircuitState) {
 		metrics.SetCircuitBreakerState(service, state.String())
@@ -172,6 +222,38 @@ func (p *BreakerPool) Get(service, instanceID string, threshold int, timeout tim
 	metrics.SetCircuitBreakerState(service, StateClosed.String())
 	p.breakers[key] = cb
 	return cb
+}
+
+func (p *BreakerPool) pruneLocked(now time.Time) {
+	for k, cb := range p.breakers {
+		cb.mu.Lock()
+		evict := cb.state == StateClosed && now.Sub(cb.lastAccess) > breakerIdleEvictTTL
+		cb.mu.Unlock()
+		if evict {
+			delete(p.breakers, k)
+		}
+	}
+	p.nextPrune = now.Add(breakerPruneInterval)
+}
+
+func (p *BreakerPool) evictOldestClosedLocked() {
+	var oldestKey breakerKey
+	var oldestTime time.Time
+	found := false
+	for k, cb := range p.breakers {
+		cb.mu.Lock()
+		isClosed := cb.state == StateClosed
+		last := cb.lastAccess
+		cb.mu.Unlock()
+		if isClosed && (!found || last.Before(oldestTime)) {
+			oldestKey = k
+			oldestTime = last
+			found = true
+		}
+	}
+	if found {
+		delete(p.breakers, oldestKey)
+	}
 }
 
 // BreakerSnapshot 描述单个服务实例的实时熔断器状态，供状态端点与管理端展示。

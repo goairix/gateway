@@ -73,6 +73,10 @@ func (s InstanceSnapshot) Weight(i int) int { return s.instances[i].Weight }
 
 func (s InstanceSnapshot) ID(i int) string { return s.instances[i].ID }
 
+func (s InstanceSnapshot) ControlID(i int) string { return s.instances[i].EffectiveControlID() }
+
+func (s InstanceSnapshot) RegisteredAt(i int) string { return s.instances[i].RegisteredAt }
+
 // Instance 返回独立副本，调用方可以修改实例及其元数据。
 func (s InstanceSnapshot) Instance(i int) ServiceInstance {
 	inst := s.instances[i]

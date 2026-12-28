@@ -129,16 +129,22 @@ func (s *Server) ReloadApplied(newCfg *config.Config) ([]string, error) {
 }
 
 // buildHandler 根据配置构建完整的请求处理管线
-func (s *Server) buildHandler(cfg *config.Config, traffic *trafficHistory) http.Handler {
+func (s *Server) buildHandler(cfg *config.Config, traffic *trafficHistory) (http.Handler, []*proxy.Mirrorer) {
 	s.dispatcher.SetAllowedOrigins(cfg.CORS.AllowedOrigins)
+	s.dispatcher.ResetTLSTransports()
 	ipExtractor := middleware.NewClientIPExtractor(cfg.Server.TrustedProxies)
 
 	r := router.New(cfg.Routes)
 	prefix := cfg.Server.EffectiveRoutePrefix()
 	lookup := discovery.WithServiceControls(snapshotLookup(s.discovery), cfg.ServiceControls)
 	handlers := make(map[*config.RouteConfig]http.Handler, len(cfg.Routes))
+	var mirrorers []*proxy.Mirrorer
 	for route := range r.Routes {
-		handlers[route] = s.routeHandler(cfg, route, lookup, ipExtractor)
+		h, m := s.routeHandler(cfg, route, lookup, ipExtractor)
+		handlers[route] = h
+		if m != nil {
+			mirrorers = append(mirrorers, m)
+		}
 	}
 	type matchedRouteKey struct{}
 	resolve := func(req *http.Request) *config.RouteConfig {
@@ -208,7 +214,7 @@ func (s *Server) buildHandler(cfg *config.Config, traffic *trafficHistory) http.
 		})
 	}
 	mux.Handle("/", handler)
-	return mux
+	return mux, mirrorers
 }
 
 // Start 启动 HTTP(S) 服务器
@@ -231,14 +237,19 @@ func (s *Server) Serve(listener net.Listener) error {
 	return s.httpServer.Serve(listener)
 }
 
-// Shutdown 优雅关闭 HTTP 服务器，同时通知活跃的 SSE 流与被 Hijack 的 WebSocket 隧道有序退出。
+// Shutdown 优雅关闭 HTTP 服务器，同时通知活跃的 SSE 流、WebSocket 隧道与在途镜像请求有序退出。
 func (s *Server) Shutdown(ctx context.Context) error {
 	slog.Info("网关正在关闭")
 	s.shutting.Store(true)
-	// 先取消 BaseContext，让长连接 SSE 流感知关闭信号；并优雅关闭 WebSocket 连接。
+	// 先取消 BaseContext，让长连接 SSE 流与异步镜像请求感知关闭信号；并优雅关闭 WebSocket 连接。
 	s.baseCancel()
 	wsErr := s.dispatcher.Shutdown(ctx)
 	httpErr := s.httpServer.Shutdown(ctx)
+	if state := s.handler.Load(); state != nil {
+		for _, m := range state.mirrorers {
+			m.WaitContext(ctx)
+		}
+	}
 	return errors.Join(httpErr, wsErr)
 }
 
@@ -308,8 +319,9 @@ func (s *Server) newRouteBalancers(route *config.RouteConfig, ipExtractor *middl
 	}
 }
 
-func (s *Server) routeHandler(cfg *config.Config, route *config.RouteConfig, lookup lookupInstances, ipExtractor *middleware.ClientIPExtractor) http.Handler {
+func (s *Server) routeHandler(cfg *config.Config, route *config.RouteConfig, lookup lookupInstances, ipExtractor *middleware.ClientIPExtractor) (http.Handler, *proxy.Mirrorer) {
 	getBalancer := s.newRouteBalancers(route, ipExtractor)
+	usesWeighted := route.LoadBalancer == "weighted" || (route.SlowStart > 0 && (route.LoadBalancer == "" || route.LoadBalancer == "round_robin"))
 	maxSize := cfg.Server.MaxRequestBodySize
 	if route.MaxRequestBodySize != nil {
 		maxSize = *route.MaxRequestBodySize
@@ -318,7 +330,11 @@ func (s *Server) routeHandler(cfg *config.Config, route *config.RouteConfig, loo
 	var mirrorer *proxy.Mirrorer
 	var mirrorBalancer snapshotBalancer
 	if route.Mirror != nil && route.Mirror.Ratio > 0 && route.Mirror.Service != "" {
-		mirrorer = proxy.NewMirrorer(*route.Mirror)
+		tr, trErr := s.dispatcher.TransportFor(route.UpstreamTLS)
+		if trErr != nil {
+			slog.Warn("构建流量镜像 TLS 传输层失败，使用默认传输层", "route", route.Name, "error", trErr)
+		}
+		mirrorer = proxy.NewMirrorerWithContext(s.baseCtx, *route.Mirror, tr)
 		mirrorBalancer = loadbalancer.NewRoundRobin()
 	}
 
@@ -329,7 +345,7 @@ func (s *Server) routeHandler(cfg *config.Config, route *config.RouteConfig, loo
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		if route.SlowStart > 0 {
+		if route.SlowStart > 0 && usesWeighted {
 			instances = loadbalancer.ApplySlowStart(instances, route.SlowStart, time.Now())
 		}
 		balancer := getBalancer(serviceName)
@@ -360,6 +376,10 @@ func (s *Server) routeHandler(cfg *config.Config, route *config.RouteConfig, loo
 		var selectNext proxy.InstanceSelector
 		if instances.Len() > 1 && (route.Retry.Count > 0 || (route.CircuitBreaker != nil && route.CircuitBreaker.Enabled)) {
 			selectNext = func(exclude map[string]struct{}) (*discovery.ServiceInstance, func(), error) {
+				if wrr, ok := balancer.(*loadbalancer.WeightedRoundRobin); ok {
+					inst, selErr := wrr.SelectSnapshotExcluding(instances, exclude)
+					return inst, nil, selErr
+				}
 				// 从当前快照筛选尚未尝试过的实例进行故障转移。
 				var candidates []discovery.ServiceInstance
 				for i := 0; i < instances.Len(); i++ {
@@ -379,23 +399,27 @@ func (s *Server) routeHandler(cfg *config.Config, route *config.RouteConfig, loo
 			}
 		}
 
+		req = req.WithContext(proxy.WithResolvedService(req.Context(), serviceName))
 		s.dispatcher.ForwardWithSelector(w, req, route, instance, selectNext)
 	})
 
-	// 先执行路由级安全与流量中间件（IPFilter / RateLimit / Auth / RequestSign / Rewrite），
+	// 先执行路由级安全与流量中间件（IPFilter / Bulkhead / RateLimit / Auth / RequestSign / Compression / Cache / Rewrite），
 	// 再执行上游实例选择与 LeastConn 占槽，避免未认证或被限流请求探测后端或耗尽连接槽。
 	var handler http.Handler = upstreamHandler
 	if wrap := buildPostRouteMiddleware(cfg, route, ipExtractor); wrap != nil {
 		handler = wrap(handler)
 	}
-	if route.Type != "websocket" && route.Type != "sse" && maxSize > 0 {
+	if maxSize > 0 {
 		next := handler
 		handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			req.Body = http.MaxBytesReader(w, req.Body, maxSize)
+			// 仅放行真正的 WebSocket 升级请求；普通 HTTP（包括发往 websocket 路由的 POST/PUT）和 SSE 均受请求体上限保护。
+			if proxy.RequestProtocol(req, route.Type) != "ws" {
+				req.Body = http.MaxBytesReader(w, req.Body, maxSize)
+			}
 			next.ServeHTTP(w, req)
 		})
 	}
-	return handler
+	return handler, mirrorer
 }
 
 // buildPostRouteMiddleware 构建路由级中间件链
@@ -451,8 +475,8 @@ func buildPostRouteMiddleware(cfg *config.Config, route *config.RouteConfig, ipE
 		mws = append(mws, middleware.NewCompression(*route.Middleware.Compression))
 	}
 
-	// 热点 GET 响应缓存（有界 LRU + singleflight）
-	if route.Middleware.Cache != nil && route.Middleware.Cache.Enabled {
+	// 热点 GET 响应缓存（仅限普通 HTTP 路由，避免干扰 WebSocket Hijack 或 SSE 长流）
+	if route.Middleware.Cache != nil && route.Middleware.Cache.Enabled && route.Type != "websocket" && route.Type != "sse" {
 		mws = append(mws, middleware.NewResponseCache(*route.Middleware.Cache))
 	}
 

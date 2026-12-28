@@ -32,9 +32,10 @@ type RouteStatus struct {
 }
 
 type servingState struct {
-	traffic *trafficHistory
-	handler http.Handler
-	status  RouteStatus
+	traffic   *trafficHistory
+	handler   http.Handler
+	mirrorers []*proxy.Mirrorer
+	status    RouteStatus
 }
 
 func (s *Server) activate(cfg *config.Config) {
@@ -48,7 +49,7 @@ func (s *Server) activate(cfg *config.Config) {
 			traffic = &trafficHistory{startedAt: time.Now().UTC()}
 		}
 	}
-	handler := s.buildHandler(cfg, traffic)
+	handler, mirrorers := s.buildHandler(cfg, traffic)
 	prefix := cfg.Server.EffectiveRoutePrefix()
 	controls := cfg.ServiceControls
 	if controls == nil {
@@ -62,7 +63,7 @@ func (s *Server) activate(cfg *config.Config) {
 		Routes:          config.SummarizeRoutes(cfg.Routes),
 		AppliedAt:       time.Now().UTC(),
 	}
-	s.handler.Store(&servingState{handler: handler, status: status, traffic: traffic})
+	s.handler.Store(&servingState{handler: handler, mirrorers: mirrorers, status: status, traffic: traffic})
 }
 
 // StatusHandler is mounted only on the opt-in management listener.

@@ -70,3 +70,42 @@ func (w *WeightedRoundRobin) SelectSnapshot(instances discovery.InstanceSnapshot
 	selected := instances.Instance(best.index)
 	return &selected, nil
 }
+
+// SelectSnapshotExcluding 在故障转移/重试场景下跳过已尝试实例，同时保留其余实例的平滑加权状态不被清空。
+func (w *WeightedRoundRobin) SelectSnapshotExcluding(instances discovery.InstanceSnapshot, exclude map[string]struct{}) (*discovery.ServiceInstance, error) {
+	if instances.Len() == 0 {
+		return nil, errors.New("没有可用的服务实例")
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	totalWeight := 0
+	var best *weightedInstance
+	bestIdx := -1
+	for i := 0; i < instances.Len(); i++ {
+		id := instances.ID(i)
+		if _, skip := exclude[id]; skip {
+			continue
+		}
+		wi := w.weights[id]
+		if wi == nil {
+			wi = &weightedInstance{}
+			w.weights[id] = wi
+		}
+		wi.index = i
+		weight := max(1, instances.Weight(i))
+		wi.currentWeight += weight
+		totalWeight += weight
+		if best == nil || wi.currentWeight > best.currentWeight {
+			best = wi
+			bestIdx = i
+		}
+	}
+	if best == nil || bestIdx < 0 {
+		return nil, errors.New("没有可用的备用服务实例")
+	}
+	best.currentWeight -= totalWeight
+	selected := instances.Instance(bestIdx)
+	return &selected, nil
+}

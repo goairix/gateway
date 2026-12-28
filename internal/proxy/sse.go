@@ -35,10 +35,12 @@ var sseTransport = &http.Transport{
 	IdleConnTimeout:       90 * time.Second,
 }
 
-// SSEProxy SSE 透明代理，支持 keepalive 心跳和客户端重连配置。
+// SSEProxy SSE 透明代理，支持 keepalive 心跳、客户端重连配置与缓存的 TLS 连接池。
 type SSEProxy struct {
-	mu       sync.RWMutex
-	defaults config.SSEConfig
+	mu            sync.RWMutex
+	defaults      config.SSEConfig
+	tlsMu         sync.RWMutex
+	tlsTransports map[discovery.TLSConfig]*http.Transport
 }
 
 // Configure 设置独立使用 Forward 时的默认配置（并发安全）。
@@ -53,7 +55,49 @@ func (p *SSEProxy) Configure(cfg *config.SSEConfig) {
 
 // NewSSEProxy 创建 SSE 代理实例
 func NewSSEProxy() *SSEProxy {
-	return &SSEProxy{}
+	return &SSEProxy{
+		tlsTransports: make(map[discovery.TLSConfig]*http.Transport),
+	}
+}
+
+// ResetTLSTransports 在配置热更新时清空并关闭旧 SSE TLS 连接池。
+func (p *SSEProxy) ResetTLSTransports() {
+	if p == nil {
+		return
+	}
+	p.tlsMu.Lock()
+	old := p.tlsTransports
+	p.tlsTransports = make(map[discovery.TLSConfig]*http.Transport)
+	p.tlsMu.Unlock()
+	for _, tr := range old {
+		tr.CloseIdleConnections()
+	}
+}
+
+func (p *SSEProxy) transportFor(tlsCfg *discovery.TLSConfig) (*http.Transport, string, error) {
+	if tlsCfg == nil || (!tlsCfg.Enabled && tlsCfg.CAFile == "" && tlsCfg.CertFile == "" && tlsCfg.KeyFile == "" && tlsCfg.ServerName == "" && !tlsCfg.InsecureSkipVerify) {
+		return sseTransport, "http", nil
+	}
+	key := *tlsCfg
+	p.tlsMu.RLock()
+	tr := p.tlsTransports[key]
+	p.tlsMu.RUnlock()
+	if tr != nil {
+		return tr, "https", nil
+	}
+	built, err := tlsCfg.BuildTLSConfig()
+	if err != nil {
+		return nil, "", err
+	}
+	p.tlsMu.Lock()
+	defer p.tlsMu.Unlock()
+	if tr = p.tlsTransports[key]; tr != nil {
+		return tr, "https", nil
+	}
+	tr = sseTransport.Clone()
+	tr.TLSClientConfig = built
+	p.tlsTransports[key] = tr
+	return tr, "https", nil
 }
 
 // Forward 将 SSE 请求转发到后端并实时推送给客户端。
@@ -74,20 +118,13 @@ func (p *SSEProxy) forward(w http.ResponseWriter, r *http.Request, instance *dis
 		keepalive = sseCfg.Keepalive
 	}
 
-	tr := sseTransport
-	scheme := "http"
-	if upstreamTLS != nil && (upstreamTLS.Enabled || upstreamTLS.CAFile != "" || upstreamTLS.CertFile != "" || upstreamTLS.InsecureSkipVerify) {
-		tlsCfg, err := upstreamTLS.BuildTLSConfig()
-		if err != nil {
-			slog.Error("构建 SSE 上游 TLS 配置失败", "error", err)
-			http.Error(w, "后端服务不可用", http.StatusBadGateway)
-			return
-		}
-		cloned := sseTransport.Clone()
-		cloned.TLSClientConfig = tlsCfg
-		tr = cloned
-		scheme = "https"
-	} else if instance.Metadata["scheme"] == "https" {
+	tr, scheme, err := p.transportFor(upstreamTLS)
+	if err != nil {
+		slog.Error("构建 SSE 上游 TLS 配置失败", "error", err)
+		http.Error(w, "后端服务不可用", http.StatusBadGateway)
+		return
+	}
+	if instance.Metadata["scheme"] == "https" {
 		scheme = "https"
 	}
 

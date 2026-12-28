@@ -30,8 +30,34 @@ func (d *Dispatcher) SetAllowedOrigins(origins []string) {
 	d.wsProxy.SetAllowedOrigins(origins)
 }
 
-// Shutdown 优雅关闭活跃的长连接代理隧道（如 WebSocket）。
+type resolvedServiceKey struct{}
+
+// WithResolvedService 将路由/灰度解析后的最终目标服务名绑定到请求上下文，供熔断器按准确服务名统计（含 K8s FQN）。
+func WithResolvedService(ctx context.Context, serviceName string) context.Context {
+	return context.WithValue(ctx, resolvedServiceKey{}, serviceName)
+}
+
+// ResetTLSTransports 在配置热更新时重置上游 TLS 连接池，释放旧连接并重新加载轮换后的证书。
+func (d *Dispatcher) ResetTLSTransports() {
+	if d == nil {
+		return
+	}
+	d.httpProxy.ResetTLSTransports()
+	d.sseProxy.ResetTLSTransports()
+}
+
+// TransportFor 返回匹配指定上游 TLS 配置的复用 HTTP 传输层（供流量镜像等旁路使用）。
+func (d *Dispatcher) TransportFor(tlsCfg *discovery.TLSConfig) (*http.Transport, error) {
+	if d == nil || d.httpProxy == nil {
+		return defaultHTTPTransport, nil
+	}
+	tr, _, err := d.httpProxy.transportFor(tlsCfg)
+	return tr, err
+}
+
+// Shutdown 优雅关闭活跃的长连接代理隧道（如 WebSocket）并释放 TLS 空闲连接。
 func (d *Dispatcher) Shutdown(ctx context.Context) error {
+	d.ResetTLSTransports()
 	return d.wsProxy.Shutdown(ctx)
 }
 
