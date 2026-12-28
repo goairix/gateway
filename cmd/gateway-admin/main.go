@@ -81,7 +81,13 @@ func run(ctx context.Context, path, addr, env, nodes, nodesDNS, account string, 
 		stop, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		err := srv.Shutdown(stop)
-		closeConsole(stop)
+		closeCtx := stop
+		if closeCtx.Err() != nil {
+			var closeCancel context.CancelFunc
+			closeCtx, closeCancel = context.WithTimeout(context.Background(), 2*time.Second)
+			defer closeCancel()
+		}
+		closeConsole(closeCtx)
 		return err
 	}
 }

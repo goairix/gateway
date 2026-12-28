@@ -69,6 +69,8 @@ type webhookNotifier struct {
 	baseCtx    context.Context
 	cancel     context.CancelFunc
 	sem        chan struct{}
+	mu         sync.Mutex
+	closed     bool
 	wg         sync.WaitGroup
 }
 
@@ -134,13 +136,20 @@ func (n *webhookNotifier) Notify(event WebhookEvent) {
 	if err != nil {
 		return
 	}
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return
+	}
 	select {
 	case n.sem <- struct{}{}:
 	default:
+		n.mu.Unlock()
 		slog.Warn("Webhook 通知队列已满，丢弃事件", "event", event.Event)
 		return
 	}
 	n.wg.Add(1)
+	n.mu.Unlock()
 	go func() {
 		defer n.wg.Done()
 		defer func() { <-n.sem }()
@@ -177,6 +186,9 @@ func (n *webhookNotifier) Close(ctx context.Context) {
 	if n == nil {
 		return
 	}
+	n.mu.Lock()
+	n.closed = true
+	n.mu.Unlock()
 	done := make(chan struct{})
 	go func() {
 		n.wg.Wait()

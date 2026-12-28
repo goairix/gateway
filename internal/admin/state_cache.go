@@ -9,6 +9,7 @@ import (
 // Each Console handler owns a single environment's immutable, encoded status response.
 type stateCache struct {
 	mu      sync.Mutex
+	closed  bool
 	current *stateRead
 	baseCtx context.Context
 	cancel  context.CancelFunc
@@ -29,6 +30,10 @@ type stateRead struct {
 
 func (c *stateCache) read(ctx context.Context, load func(context.Context) ([]byte, error)) ([]byte, error) {
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, context.Canceled
+	}
 	if c.baseCtx == nil {
 		c.baseCtx, c.cancel = context.WithCancel(context.Background())
 	}
@@ -72,6 +77,7 @@ func (c *stateCache) close(ctx context.Context) {
 		return
 	}
 	c.mu.Lock()
+	c.closed = true
 	cancel := c.cancel
 	c.mu.Unlock()
 	if cancel != nil {
