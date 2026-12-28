@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"math/rand/v2"
 	"net"
 	"strconv"
 	"sync"
@@ -22,13 +23,17 @@ type serviceDiscovery struct {
 	pinned      bool
 	subscribers int
 
-	mu  sync.RWMutex
-	err error
+	mu     sync.RWMutex
+	loaded bool // 至少成功建立过一次订阅；此后重连失败继续保留缓存供读取。
+	err    error
 }
 
 // GetInstances 按服务名懒加载并建立 Watch，返回持续更新的共享实例集。
 // 无可用实例返回空实例集；等待首次查询时支持 ctx 取消。
 func (r *Registry) GetInstances(ctx context.Context, serviceName string) (*sdk.InstanceSet, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	r.mu.RLock()
 	d := r.discovery[serviceName]
 	pinned := !r.closed && d != nil && d.pinned
@@ -43,6 +48,9 @@ func (r *Registry) GetInstances(ctx context.Context, serviceName string) (*sdk.I
 // SubscribeInstances 共享服务的 Watch。ctx 控制首次加载，成功后调用 release 释放订阅。
 // 最后一个订阅释放后停止 Watch，GetInstances 使用过的服务则持续更新至 Close。
 func (r *Registry) SubscribeInstances(ctx context.Context, serviceName string) (*sdk.InstanceSet, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return r.acquireInstances(ctx, serviceName, false)
 }
 
@@ -112,7 +120,7 @@ func (d *serviceDiscovery) waitInstances(ctx context.Context) (*sdk.InstanceSet,
 	}
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	if d.err != nil {
+	if !d.loaded && d.err != nil {
 		return nil, d.err
 	}
 	return d.set, nil
@@ -146,7 +154,13 @@ func (r *Registry) discoveryLoop(ctx context.Context, d *serviceDiscovery) {
 			d.apply(sub.Initial())
 		}
 		d.mu.Lock()
-		d.err = err
+		if err == nil {
+			d.loaded = true
+			d.err = nil
+		} else if !d.loaded {
+			// 仅在尚未完成过首次同步时暴露错误；已加载过则保留本地缓存继续服务。
+			d.err = err
+		}
 		d.mu.Unlock()
 		if first {
 			close(d.ready)
@@ -184,8 +198,9 @@ func (r *Registry) discoveryLoop(ctx context.Context, d *serviceDiscovery) {
 		} else {
 			prevSubscribeFailed = true
 		}
-		// 首次加载失败或订阅通道异常关闭后，按指数退避重试直到重新建立订阅或 ctx 取消。
-		timer := time.NewTimer(backoff)
+		// 首次加载失败或订阅通道异常关闭后，按指数退避 + 抖动重试，避免集群重连风暴。
+		jitter := time.Duration(rand.Int64N(int64(backoff/4 + 1)))
+		timer := time.NewTimer(backoff + jitter)
 		select {
 		case <-ctx.Done():
 			timer.Stop()

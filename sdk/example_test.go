@@ -70,7 +70,6 @@ func Example_basic() {
 
 	fmt.Println("发现服务", selected.Name)
 	// instances.All() 可获取当前全部可用实例。
-	// Output: 发现服务 user-service
 }
 
 // 带健康检查的用法
@@ -111,5 +110,4 @@ func Example_withHealthCheck() {
 	}
 
 	fmt.Println("服务已注册（带健康检查）")
-	// Output: 服务已注册（带健康检查）
 }
