@@ -42,6 +42,10 @@ github.com/go-openapi/testify/enable/yaml/v2 v2.6.0 h1:gGHwAJ0R/5jU8BEGDbfRNR3hL
 github.com/go-openapi/testify/enable/yaml/v2 v2.6.0/go.mod h1:tY+St1SGq4NFl0QIqdTY4aEdbChAHxhyB77XQi9iJCo=
 github.com/go-openapi/testify/v2 v2.6.0 h1:5PKH2HE7YJ/LuRPQGvSxBRlFXNQhSetBLlGAgUEu3ug=
 github.com/go-openapi/testify/v2 v2.6.0/go.mod h1:SgsVHtfooshd0tublTtJ50FPKhujf47YRqauXXOUxfw=
+github.com/goairix/registry v1.0.0 h1:Cmu/oGh7rueLHSV77614pGHe4QorK1Bu/5i2QVmVoCI=
+github.com/goairix/registry v1.0.0/go.mod h1:RaOlKTPLYCu6LvDiBfAqu3tLLtoFbbaYgRiehKxv/f0=
+github.com/goairix/registry/backend/k8s v1.0.0 h1:PLnsi1bitq6J91e30yjoQ3jddNGU2cYSVYprvyM+iYQ=
+github.com/goairix/registry/backend/k8s v1.0.0/go.mod h1:yXVZRIZ9BNBAv2cuV0LRf28vNIbzRGLj6QXvYbwcqnw=
 github.com/google/gnostic-models v0.7.0 h1:qwTtogB15McXDaNqTZdzPJRHvaVJlAl+HVQnLmJEJxo=
 github.com/google/gnostic-models v0.7.0/go.mod h1:whL5G0m6dmc5cPxKc5bdKdEN3UjI7OUGxBlw57miDrQ=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
