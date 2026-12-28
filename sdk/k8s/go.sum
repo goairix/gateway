@@ -42,6 +42,8 @@ github.com/go-openapi/testify/enable/yaml/v2 v2.6.0 h1:gGHwAJ0R/5jU8BEGDbfRNR3hL
 github.com/go-openapi/testify/enable/yaml/v2 v2.6.0/go.mod h1:tY+St1SGq4NFl0QIqdTY4aEdbChAHxhyB77XQi9iJCo=
 github.com/go-openapi/testify/v2 v2.6.0 h1:5PKH2HE7YJ/LuRPQGvSxBRlFXNQhSetBLlGAgUEu3ug=
 github.com/go-openapi/testify/v2 v2.6.0/go.mod h1:SgsVHtfooshd0tublTtJ50FPKhujf47YRqauXXOUxfw=
+github.com/goairix/gateway/sdk v1.0.0 h1:UvUiM+Oc+500Oh0DAGCSpCUTJblKyaoRT5oJsBkWKPQ=
+github.com/goairix/gateway/sdk v1.0.0/go.mod h1:Zq820K4g793AttScqRLXlCcbMByo1HqlJ2ro5qBGYfY=
 github.com/goairix/registry v1.0.0 h1:Cmu/oGh7rueLHSV77614pGHe4QorK1Bu/5i2QVmVoCI=
 github.com/goairix/registry v1.0.0/go.mod h1:RaOlKTPLYCu6LvDiBfAqu3tLLtoFbbaYgRiehKxv/f0=
 github.com/goairix/registry/backend/k8s v1.0.0 h1:PLnsi1bitq6J91e30yjoQ3jddNGU2cYSVYprvyM+iYQ=

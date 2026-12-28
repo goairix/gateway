@@ -3,7 +3,7 @@ module github.com/goairix/gateway/sdk/k8s
 go 1.26.11
 
 require (
-	github.com/goairix/gateway/sdk v0.4.0
+	github.com/goairix/gateway/sdk v1.0.0
 	k8s.io/api v0.37.4
 	k8s.io/apimachinery v0.37.4
 	k8s.io/client-go v0.37.4

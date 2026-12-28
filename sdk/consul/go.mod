@@ -3,7 +3,7 @@ module github.com/goairix/gateway/sdk/consul
 go 1.26.11
 
 require (
-	github.com/goairix/gateway/sdk v0.4.0
+	github.com/goairix/gateway/sdk v1.0.0
 	github.com/google/uuid v1.6.0
 )
 
