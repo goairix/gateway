@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -258,7 +259,12 @@ type snapshotBalancer interface {
 }
 
 func (s *Server) newRouteBalancers(route *config.RouteConfig, ipExtractor *middleware.ClientIPExtractor) func(serviceName string) snapshotBalancer {
-	switch route.LoadBalancer {
+	strategy := route.LoadBalancer
+	// 启用慢启动时若未指定权重策略，自动升级为平滑加权轮询，使预热权重爬坡生效。
+	if route.SlowStart > 0 && (strategy == "" || strategy == "round_robin") {
+		strategy = "weighted"
+	}
+	switch strategy {
 	case "weighted":
 		// 按目标服务独立维护平滑加权轮询状态，防止灰度分流在主/灰度服务间切换时破坏权重计数。
 		byService := map[string]snapshotBalancer{
@@ -309,12 +315,22 @@ func (s *Server) routeHandler(cfg *config.Config, route *config.RouteConfig, loo
 		maxSize = *route.MaxRequestBodySize
 	}
 
+	var mirrorer *proxy.Mirrorer
+	var mirrorBalancer snapshotBalancer
+	if route.Mirror != nil && route.Mirror.Ratio > 0 && route.Mirror.Service != "" {
+		mirrorer = proxy.NewMirrorer(*route.Mirror)
+		mirrorBalancer = loadbalancer.NewRoundRobin()
+	}
+
 	upstreamHandler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		serviceName := router.ResolveCanary(route.Canary, route.Service, req)
 		instances, err := lookup(serviceName)
 		if err != nil || instances.Len() == 0 {
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 			return
+		}
+		if route.SlowStart > 0 {
+			instances = loadbalancer.ApplySlowStart(instances, route.SlowStart, time.Now())
 		}
 		balancer := getBalancer(serviceName)
 		var instance *discovery.ServiceInstance
@@ -330,6 +346,15 @@ func (s *Server) routeHandler(cfg *config.Config, route *config.RouteConfig, loo
 		if err != nil {
 			http.Error(w, "no available instance", http.StatusServiceUnavailable)
 			return
+		}
+
+		// 异步旁路流量镜像（不阻塞主链路，不影响主响应）
+		if mirrorer != nil {
+			if mirrorSnaps, mErr := lookup(route.Mirror.Service); mErr == nil && mirrorSnaps.Len() > 0 {
+				if mirrorInst, selErr := mirrorBalancer.SelectSnapshot(mirrorSnaps, req); selErr == nil && mirrorInst != nil {
+					mirrorer.MaybeMirror(req, route, mirrorInst)
+				}
+			}
 		}
 
 		var selectNext proxy.InstanceSelector
@@ -382,9 +407,20 @@ func buildPostRouteMiddleware(cfg *config.Config, route *config.RouteConfig, ipE
 		mws = append(mws, middleware.NewRouteIPFilter(*route.Middleware.IPFilter, ipExtractor))
 	}
 
-	// 限流（放在认证之前防止暴力破解认证接口）
+	// 路由级并发隔离（Bulkhead）
+	if route.Middleware.Concurrency != nil && route.Middleware.Concurrency.Enabled {
+		mws = append(mws, middleware.NewConcurrencyLimit(*route.Middleware.Concurrency))
+	}
+
+	// 按 IP / Header 维度的限流放在认证之前，防止暴力破解认证接口；
+	// 按 Claim 维度的限流放在认证之后，以读取网关注入的身份 Claim 头。
+	rateLimitAfterAuth := false
 	if route.Middleware.RateLimit != nil && route.Middleware.RateLimit.Enabled {
-		mws = append(mws, middleware.NewRateLimit(cfg.RateLimit, *route.Middleware.RateLimit, route.Name, ipExtractor))
+		if strings.EqualFold(strings.TrimSpace(route.Middleware.RateLimit.KeyBy), "claim") {
+			rateLimitAfterAuth = true
+		} else {
+			mws = append(mws, middleware.NewRateLimit(cfg.RateLimit, *route.Middleware.RateLimit, route.Name, ipExtractor))
+		}
 	}
 
 	// 认证（若路由要求认证但方案缺失，fail-closed 返回 500 而非静默跳过）
@@ -401,12 +437,26 @@ func buildPostRouteMiddleware(cfg *config.Config, route *config.RouteConfig, ipE
 		}
 	}
 
+	if rateLimitAfterAuth {
+		mws = append(mws, middleware.NewRateLimit(cfg.RateLimit, *route.Middleware.RateLimit, route.Name, ipExtractor))
+	}
+
 	// 请求签名验证
 	if route.Middleware.RequestSign != nil && route.Middleware.RequestSign.Enabled {
 		mws = append(mws, middleware.NewRequestSign(cfg.RequestSign))
 	}
 
-	// 请求重写
+	// 响应 Gzip 压缩（位于缓存外层，使压缩与非压缩客户端共享未压缩缓存副本）
+	if route.Middleware.Compression != nil && route.Middleware.Compression.Enabled {
+		mws = append(mws, middleware.NewCompression(*route.Middleware.Compression))
+	}
+
+	// 热点 GET 响应缓存（有界 LRU + singleflight）
+	if route.Middleware.Cache != nil && route.Middleware.Cache.Enabled {
+		mws = append(mws, middleware.NewResponseCache(*route.Middleware.Cache))
+	}
+
+	// 请求与响应重写
 	if route.Middleware.Rewrite != nil {
 		mws = append(mws, middleware.NewRewrite(*route.Middleware.Rewrite))
 	}

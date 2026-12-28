@@ -93,19 +93,61 @@ func failClosedAuth(msg string) Middleware {
 	}
 }
 
-// newJWTAuth 创建 JWT 认证中间件
+// newJWTAuth 创建 JWT 认证中间件，支持对称（HS256/384/512）和非对称（RS256/384/512、ES256/384/512、EdDSA + PEM/JWKS）验签。
 func newJWTAuth(cfg *config.JWTConfig, optional bool) Middleware {
-	if cfg == nil || cfg.Secret == "" || len(cfg.Algorithms) == 0 {
+	if cfg == nil || len(cfg.Algorithms) == 0 {
 		return failClosedAuth("JWT 认证配置不完整")
 	}
+
 	allowedAlgs := make(map[string]struct{}, len(cfg.Algorithms))
+	needsSymmetric := false
+	needsAsymmetric := false
 	for _, alg := range cfg.Algorithms {
 		allowedAlgs[alg] = struct{}{}
+		switch alg {
+		case "HS256", "HS384", "HS512":
+			needsSymmetric = true
+		case "RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "EdDSA":
+			needsAsymmetric = true
+		default:
+			return failClosedAuth(fmt.Sprintf("不支持的 JWT 签名算法: %s", alg))
+		}
 	}
+
+	if needsSymmetric && cfg.Secret == "" {
+		return failClosedAuth("JWT HMAC 认证缺少 secret")
+	}
+
+	var staticPubKey any
+	var jwksStore *jwksKeyStore
+	if needsAsymmetric {
+		if cfg.PublicKeyPEM != "" || cfg.PublicKeyFile != "" {
+			pub, err := loadStaticPublicKey(cfg.PublicKeyPEM, cfg.PublicKeyFile)
+			if err != nil {
+				return failClosedAuth(fmt.Sprintf("JWT 公钥加载失败: %v", err))
+			}
+			staticPubKey = pub
+		}
+		if cfg.JWKSURL != "" {
+			jwksStore = newJWKSKeyStore(cfg.JWKSURL, cfg.JWKSCacheTTL)
+		}
+		if staticPubKey == nil && jwksStore == nil {
+			return failClosedAuth("JWT 非对称认证缺少公钥或 JWKS 配置")
+		}
+	}
+
 	secret := []byte(cfg.Secret)
 	headerName := cfg.Header
 	if headerName == "" {
 		headerName = "Authorization"
+	}
+
+	parserOpts := []jwt.ParserOption{jwt.WithValidMethods(cfg.Algorithms)}
+	if cfg.Issuer != "" {
+		parserOpts = append(parserOpts, jwt.WithIssuer(cfg.Issuer))
+	}
+	if cfg.Audience != "" {
+		parserOpts = append(parserOpts, jwt.WithAudience(cfg.Audience))
 	}
 
 	return func(next http.Handler) http.Handler {
@@ -135,13 +177,26 @@ func newJWTAuth(cfg *config.JWTConfig, optional bool) Middleware {
 				if _, ok := allowedAlgs[alg]; !ok {
 					return nil, fmt.Errorf("不支持的签名算法: %s", alg)
 				}
-				switch {
-				case strings.HasPrefix(alg, "HS"):
+				switch alg {
+				case "HS256", "HS384", "HS512":
 					return secret, nil
+				case "RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "EdDSA":
+					if jwksStore != nil {
+						kid, _ := token.Header["kid"].(string)
+						if key, err := jwksStore.Lookup(r.Context(), kid, alg); err == nil {
+							return key, nil
+						} else if staticPubKey == nil {
+							return nil, err
+						}
+					}
+					if staticPubKey != nil && keyMatchesAlgorithm(staticPubKey, alg) {
+						return staticPubKey, nil
+					}
+					return nil, fmt.Errorf("公钥类型与算法 %s 不匹配", alg)
 				default:
 					return nil, fmt.Errorf("不支持的密钥类型: %s", alg)
 				}
-			})
+			}, parserOpts...)
 
 			if err != nil || !token.Valid {
 				http.Error(w, "认证失败", http.StatusUnauthorized)

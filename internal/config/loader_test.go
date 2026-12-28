@@ -83,6 +83,18 @@ func TestLoadChecksOnlyActiveRoutePolicies(t *testing.T) {
 		{"zero rate limit qps", "local", "{}", "{rate_limit: {enabled: true, qps: 0}}", true},
 		{"bad OAuth endpoint", "local", "{type: oauth2, oauth2: {introspect_endpoint: relative}}", "{auth: {scheme: example}}", true},
 		{"valid OAuth endpoint", "local", "{type: oauth2, oauth2: {introspect_endpoint: 'https://issuer.test/introspect'}}", "{auth: {scheme: example}}", false},
+		{"RS256 with JWKS URL", "local", "{type: jwt, jwt: {algorithms: [RS256], jwks_url: 'https://issuer.test/.well-known/jwks.json'}}", "{auth: {scheme: example}}", false},
+		{"RS256 with inline PEM", "local", "{type: jwt, jwt: {algorithms: [RS256], public_key_pem: '-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----'}}", "{auth: {scheme: example}}", false},
+		{"RS256 missing key source", "local", "{type: jwt, jwt: {algorithms: [RS256]}}", "{auth: {scheme: example}}", true},
+		{"RS256 bad JWKS URL", "local", "{type: jwt, jwt: {algorithms: [RS256], jwks_url: 'ftp://bad.test/jwks'}}", "{auth: {scheme: example}}", true},
+		{"mixed HS and RS without secret", "local", "{type: jwt, jwt: {algorithms: [HS256, RS256], jwks_url: 'https://issuer.test/jwks'}}", "{auth: {scheme: example}}", true},
+		{"valid header rate limit", "local", "{}", "{rate_limit: {enabled: true, qps: 10, key_by: header, key_name: X-Tenant-ID}}", false},
+		{"header rate limit missing key_name", "local", "{}", "{rate_limit: {enabled: true, qps: 10, key_by: header}}", true},
+		{"invalid rate limit key_by", "local", "{}", "{rate_limit: {enabled: true, qps: 10, key_by: cookie, key_name: sid}}", true},
+		{"valid concurrency bulkhead", "local", "{}", "{concurrency: {enabled: true, max_concurrent: 50}}", false},
+		{"invalid concurrency bulkhead", "local", "{}", "{concurrency: {enabled: true, max_concurrent: 0}}", true},
+		{"invalid rewrite path regex", "local", "{}", "{rewrite: {path_regex: '[unclosed'}}", true},
+		{"valid rewrite path regex", "local", "{}", "{rewrite: {path_regex: '^/v1/(.+)$', path_replacement: '/v2/$1'}}", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := "rate_limit: {storage: " + tc.storage + "}\nauth_schemes: {example: " + tc.scheme +

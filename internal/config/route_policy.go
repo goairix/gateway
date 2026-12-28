@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -22,12 +23,28 @@ func (s AuthSchemeConfig) Usable() bool {
 	switch s.Type {
 	case "jwt":
 		j := s.JWT
-		if j == nil || j.Secret == "" || !httpguts.ValidHeaderFieldName(j.Header) || len(j.Algorithms) == 0 {
+		if j == nil || (j.Header != "" && !httpguts.ValidHeaderFieldName(j.Header)) || len(j.Algorithms) == 0 {
 			return false
+		}
+		hasHMAC := strings.TrimSpace(j.Secret) != ""
+		hasAsymmetric := strings.TrimSpace(j.PublicKeyPEM) != "" || strings.TrimSpace(j.PublicKeyFile) != ""
+		if strings.TrimSpace(j.JWKSURL) != "" {
+			u, err := url.Parse(j.JWKSURL)
+			if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
+				return false
+			}
+			hasAsymmetric = true
 		}
 		for _, alg := range j.Algorithms {
 			switch alg {
 			case "HS256", "HS384", "HS512":
+				if !hasHMAC {
+					return false
+				}
+			case "RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "EdDSA":
+				if !hasAsymmetric {
+					return false
+				}
 			default:
 				return false
 			}
@@ -85,6 +102,34 @@ func (cfg *Config) validateRoutePolicies() error {
 			if limit.QPS <= 0 {
 				return fmt.Errorf("routes[%d].middleware.rate_limit.qps: 必须大于 0", i)
 			}
+			switch strings.ToLower(strings.TrimSpace(limit.KeyBy)) {
+			case "", "ip":
+			case "header", "claim":
+				if strings.TrimSpace(limit.KeyName) == "" {
+					return fmt.Errorf("routes[%d].middleware.rate_limit.key_name: key_by=%s 时必须指定 key_name", i, limit.KeyBy)
+				}
+			default:
+				return fmt.Errorf("routes[%d].middleware.rate_limit.key_by: 无效的限流维度 %q（仅支持 ip/header/claim）", i, limit.KeyBy)
+			}
+		}
+		if conc := route.Middleware.Concurrency; conc != nil && conc.Enabled && conc.MaxConcurrent <= 0 {
+			return fmt.Errorf("routes[%d].middleware.concurrency.max_concurrent: 必须大于 0", i)
+		}
+		if rw := route.Middleware.Rewrite; rw != nil && rw.PathRegex != "" {
+			if _, err := regexp.Compile(rw.PathRegex); err != nil {
+				return fmt.Errorf("routes[%d].middleware.rewrite.path_regex: 正则表达式无效: %w", i, err)
+			}
+		}
+		if m := route.Mirror; m != nil && m.Ratio > 0 {
+			if strings.TrimSpace(m.Service) == "" {
+				return fmt.Errorf("routes[%d].mirror.service: 启用流量镜像时目标服务不能为空", i)
+			}
+			if m.Ratio > 1 {
+				return fmt.Errorf("routes[%d].mirror.ratio: 采样比例必须在 (0, 1] 之间", i)
+			}
+		}
+		if route.SlowStart < 0 {
+			return fmt.Errorf("routes[%d].slow_start: 慢启动时长不能为负", i)
 		}
 		if a := route.Middleware.Auth; a.RequiresScheme() && (a.Scheme == "" || !cfg.AuthSchemes[a.Scheme].Usable()) {
 			return fmt.Errorf("routes[%d].middleware.auth.scheme: 认证方案不存在或不可用", i)

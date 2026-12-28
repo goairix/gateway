@@ -152,9 +152,15 @@ type AuthSchemeConfig struct {
 	OAuth2 *OAuth2Config `mapstructure:"oauth2,omitempty"`
 }
 
-// JWTConfig JWT认证配置
+// JWTConfig JWT认证配置（支持对称 HS* 与非对称 RS*/ES*/EdDSA + JWKS 自动轮转）
 type JWTConfig struct {
 	Secret          string            `mapstructure:"secret"`
+	PublicKeyPEM    string            `mapstructure:"public_key_pem"` // 可选：PEM 编码的 RSA/ECDSA/Ed25519 公钥
+	PublicKeyFile   string            `mapstructure:"public_key_file"`
+	JWKSURL         string            `mapstructure:"jwks_url"`       // 可选：远程 JWKS 端点，按 kid 自动缓存与轮转
+	JWKSCacheTTL    time.Duration     `mapstructure:"jwks_cache_ttl"` // JWKS 缓存 TTL，默认 5m
+	Issuer          string            `mapstructure:"issuer"`         // 可选：强制校验 iss
+	Audience        string            `mapstructure:"audience"`       // 可选：强制校验 aud
 	Algorithms      []string          `mapstructure:"algorithms"`
 	Header          string            `mapstructure:"header"`
 	ClaimsToHeaders map[string]string `mapstructure:"claims_to_headers"`
@@ -179,12 +185,16 @@ type OAuth2Config struct {
 type RouteConfig struct {
 	Name               string                `mapstructure:"name"`
 	Prefix             string                `mapstructure:"prefix"`
+	Hosts              []string              `mapstructure:"hosts,omitempty"`   // 可选：域名匹配（支持精确域名或 *.example.com）
+	Methods            []string              `mapstructure:"methods,omitempty"` // 可选：允许的 HTTP 方法（为空表示全部方法）
 	StripPrefix        bool                  `mapstructure:"strip_prefix"`
 	Service            string                `mapstructure:"service"`
 	Type               string                `mapstructure:"type"`
 	Timeout            time.Duration         `mapstructure:"timeout"`
+	SlowStart          time.Duration         `mapstructure:"slow_start"` // 可选：新实例慢启动预热时长（如 60s）
 	Retry              RetryConfig           `mapstructure:"retry"`
 	CircuitBreaker     *CircuitBreakerConfig `mapstructure:"circuit_breaker,omitempty"`
+	Mirror             *MirrorConfig         `mapstructure:"mirror,omitempty"` // 可选：异步流量镜像（Shadowing）
 	LoadBalancer       string                `mapstructure:"load_balancer"`
 	Middleware         RouteMiddlewareConfig `mapstructure:"middleware"`
 	Canary             []CanaryRuleConfig    `mapstructure:"canary"`
@@ -192,6 +202,15 @@ type RouteConfig struct {
 	SSE                *SSEConfig            `mapstructure:"sse,omitempty"`
 	UpstreamTLS        *TLSConfig            `mapstructure:"upstream_tls,omitempty"`
 	MaxRequestBodySize *int64                `mapstructure:"max_request_body_size,omitempty"`
+}
+
+// MirrorConfig 异步流量镜像配置（将部分线上流量异步复制给目标服务，静默丢弃响应，不阻塞主链路）
+type MirrorConfig struct {
+	Service       string        `mapstructure:"service"`
+	Ratio         float64       `mapstructure:"ratio"`          // 采样比例 (0, 1.0]
+	Timeout       time.Duration `mapstructure:"timeout"`        // 镜像请求独立超时，默认 3s
+	MaxConcurrent int           `mapstructure:"max_concurrent"` // 最大并发镜像请求数，默认 64
+	MaxBodySize   int64         `mapstructure:"max_body_size"`  // 镜像请求体复制上限，默认 1 MiB
 }
 
 // CircuitBreakerConfig 路由级熔断器配置
@@ -211,9 +230,34 @@ type RetryConfig struct {
 type RouteMiddlewareConfig struct {
 	Auth        *RouteAuthConfig        `mapstructure:"auth,omitempty"`
 	RateLimit   *RouteRateLimitConfig   `mapstructure:"rate_limit,omitempty"`
+	Concurrency *RouteConcurrencyConfig `mapstructure:"concurrency,omitempty"` // 路由级最大并发舱壁（Bulkhead）
 	RequestSign *RouteRequestSignConfig `mapstructure:"request_sign,omitempty"`
 	IPFilter    *IPFilterConfig         `mapstructure:"ip_filter,omitempty"`
 	Rewrite     *RouteRewriteConfig     `mapstructure:"rewrite,omitempty"`
+	Compression *RouteCompressionConfig `mapstructure:"compression,omitempty"` // 响应 Gzip 压缩
+	Cache       *RouteCacheConfig       `mapstructure:"cache,omitempty"`       // 热点 GET 响应缓存
+}
+
+// RouteConcurrencyConfig 路由级并发限制（舱壁隔离）
+type RouteConcurrencyConfig struct {
+	Enabled       bool `mapstructure:"enabled"`
+	MaxConcurrent int  `mapstructure:"max_concurrent"`
+}
+
+// RouteCompressionConfig 响应 Gzip 压缩配置
+type RouteCompressionConfig struct {
+	Enabled   bool `mapstructure:"enabled"`
+	MinLength int  `mapstructure:"min_length"` // 最小压缩字节数，默认 1024
+	Level     int  `mapstructure:"level"`      // Gzip 压缩级别 (-1..9)，默认 -1
+}
+
+// RouteCacheConfig 热点 GET 响应缓存配置
+type RouteCacheConfig struct {
+	Enabled     bool          `mapstructure:"enabled"`
+	TTL         time.Duration `mapstructure:"ttl"`           // 缓存有效期，默认 30s
+	MaxEntries  int           `mapstructure:"max_entries"`   // 最大缓存条目数，默认 1000
+	MaxBodySize int64         `mapstructure:"max_body_size"` // 单响应最大缓存字节数，默认 256 KiB
+	VaryHeaders []string      `mapstructure:"vary_headers"`  // 额外纳入缓存键的请求头
 }
 
 // RouteAuthConfig 路由认证中间件配置
@@ -290,8 +334,10 @@ func normalizeMode(mode string) string {
 
 // RouteRateLimitConfig 路由限流中间件配置
 type RouteRateLimitConfig struct {
-	Enabled bool `mapstructure:"enabled"`
-	QPS     int  `mapstructure:"qps"`
+	Enabled bool   `mapstructure:"enabled"`
+	QPS     int    `mapstructure:"qps"`
+	KeyBy   string `mapstructure:"key_by"`   // 限流维度: ip（默认）/ header / claim
+	KeyName string `mapstructure:"key_name"` // key_by=header/claim 时的请求头名称（如 X-Tenant-Id / X-User-Id）
 }
 
 // RouteRequestSignConfig 路由请求签名中间件配置
@@ -301,8 +347,12 @@ type RouteRequestSignConfig struct {
 
 // RouteRewriteConfig 路由重写中间件配置
 type RouteRewriteConfig struct {
-	AddHeaders    map[string]string `mapstructure:"add_headers"`    // 需要注入到请求的请求头
-	RemoveHeaders []string          `mapstructure:"remove_headers"` // 需要从请求中移除的请求头
+	PathRegex             string            `mapstructure:"path_regex"`              // 可选：请求路径正则匹配表达式
+	PathReplacement       string            `mapstructure:"path_replacement"`        // 可选：路径替换模板（支持 $1, $2）
+	AddHeaders            map[string]string `mapstructure:"add_headers"`             // 需要注入到请求的请求头
+	RemoveHeaders         []string          `mapstructure:"remove_headers"`          // 需要从请求中移除的请求头
+	AddResponseHeaders    map[string]string `mapstructure:"add_response_headers"`    // 需要注入到响应的响应头
+	RemoveResponseHeaders []string          `mapstructure:"remove_response_headers"` // 需要从响应中移除的响应头
 }
 
 // CanaryRuleConfig 灰度发布规则配置

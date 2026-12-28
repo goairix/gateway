@@ -4,6 +4,7 @@ import (
 	"hash/fnv"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -91,6 +92,8 @@ type rateLimiter struct {
 	maxPerShard int
 	qps         int
 	algorithm   string
+	keyBy       string
+	keyName     string
 	ipExtractor *ClientIPExtractor
 }
 
@@ -109,10 +112,16 @@ func newRateLimiter(globalCfg config.RateLimitConfig, routeCfg config.RouteRateL
 	}
 
 	now := time.Now()
+	keyBy := strings.ToLower(strings.TrimSpace(routeCfg.KeyBy))
+	if keyBy == "" {
+		keyBy = "ip"
+	}
 	rl := &rateLimiter{
 		maxPerShard: maxPerShard,
 		qps:         routeCfg.QPS,
 		algorithm:   algorithm,
+		keyBy:       keyBy,
+		keyName:     strings.TrimSpace(routeCfg.KeyName),
 		ipExtractor: ipExtractor,
 	}
 	for i := range rl.shards {
@@ -190,10 +199,24 @@ func (rl *rateLimiter) getLimiter(key string, now time.Time) (limiter, bool) {
 	return l, true
 }
 
+func (rl *rateLimiter) extractKey(r *http.Request) string {
+	switch rl.keyBy {
+	case "header", "claim":
+		if rl.keyName != "" {
+			if val := strings.TrimSpace(r.Header.Get(rl.keyName)); val != "" {
+				return rl.keyBy + ":" + val
+			}
+		}
+		return "ip:" + rl.ipExtractor.Extract(r)
+	default:
+		return rl.ipExtractor.Extract(r)
+	}
+}
+
 func (rl *rateLimiter) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
-		key := rl.ipExtractor.Extract(r)
+		key := rl.extractKey(r)
 		l, ok := rl.getLimiter(key, now)
 		if !ok || !l.allow(now) {
 			w.Header().Set("Retry-After", "1")

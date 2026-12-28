@@ -1,6 +1,7 @@
 package router
 
 import (
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -9,19 +10,44 @@ import (
 	"github.com/goairix/gateway/internal/config"
 )
 
-// Router 基于最长前缀匹配的路由器
+// Router 基于最长前缀、Host 与 HTTP Method 的路由器
 type Router struct {
-	routes []config.RouteConfig // 按前缀长度降序排列
+	routes []config.RouteConfig // 按前缀长度与匹配精确度降序排列
 }
 
-// New 创建路由器，路由按前缀长度降序排列以支持最长前缀匹配
+// New 创建路由器，优先按前缀长度降序，同前缀下再按 Host/Method 约束精确度降序排列
 func New(routes []config.RouteConfig) *Router {
 	sorted := make([]config.RouteConfig, len(routes))
 	copy(sorted, routes)
-	sort.Slice(sorted, func(i, j int) bool {
-		return len(sorted[i].Prefix) > len(sorted[j].Prefix)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if len(sorted[i].Prefix) != len(sorted[j].Prefix) {
+			return len(sorted[i].Prefix) > len(sorted[j].Prefix)
+		}
+		return routeSpecificity(sorted[i]) > routeSpecificity(sorted[j])
 	})
 	return &Router{routes: sorted}
+}
+
+func routeSpecificity(route config.RouteConfig) int {
+	score := 0
+	if len(route.Hosts) > 0 {
+		exact := false
+		for _, h := range route.Hosts {
+			if !strings.HasPrefix(strings.TrimSpace(h), "*.") {
+				exact = true
+				break
+			}
+		}
+		if exact {
+			score += 4
+		} else {
+			score += 2
+		}
+	}
+	if len(route.Methods) > 0 {
+		score += 1
+	}
+	return score
 }
 
 // Routes 遍历与 Match 使用同一快照的路由，供网关预建请求处理链。
@@ -59,11 +85,65 @@ func (r *Router) MatchScoped(req *http.Request, prefix string) (*config.RouteCon
 		}
 	}
 	for i := range r.routes {
-		if matchPrefixSegment(path, r.routes[i].Prefix) {
-			return &r.routes[i], true
+		route := &r.routes[i]
+		if matchPrefixSegment(path, route.Prefix) &&
+			matchHost(req.Host, route.Hosts) &&
+			matchMethod(req.Method, route.Methods) {
+			return route, true
 		}
 	}
 	return nil, false
+}
+
+func normalizeHost(raw string) string {
+	h := strings.TrimSpace(raw)
+	if h == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	h = strings.TrimSuffix(strings.ToLower(h), ".")
+	return h
+}
+
+func matchHost(reqHost string, patterns []string) bool {
+	if len(patterns) == 0 {
+		return true
+	}
+	host := normalizeHost(reqHost)
+	if host == "" {
+		return false
+	}
+	for _, raw := range patterns {
+		p := normalizeHost(raw)
+		if p == "" {
+			continue
+		}
+		if strings.HasPrefix(p, "*.") {
+			suffix := p[1:] // ".example.com"
+			if len(host) > len(suffix) && strings.HasSuffix(host, suffix) {
+				return true
+			}
+			continue
+		}
+		if host == p {
+			return true
+		}
+	}
+	return false
+}
+
+func matchMethod(reqMethod string, methods []string) bool {
+	if len(methods) == 0 {
+		return true
+	}
+	for _, m := range methods {
+		if strings.EqualFold(reqMethod, strings.TrimSpace(m)) {
+			return true
+		}
+	}
+	return false
 }
 
 // matchPrefixSegment 按路径段边界匹配路由前缀，防止 /api/v1/users 误匹配 /api/v1/users-admin。
