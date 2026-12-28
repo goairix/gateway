@@ -1,4 +1,4 @@
-package middleware
+package auth
 
 import (
 	"context"
@@ -67,6 +67,7 @@ type jwksKeyStore struct {
 	minRefreshGap time.Duration
 	maxStaleAge   time.Duration
 	client        *http.Client
+	ownedTr       *http.Transport
 
 	mu          sync.RWMutex
 	keys        []cachedJWK
@@ -82,16 +83,19 @@ func newJWKSKeyStore(jwksURL string, ttl time.Duration) *jwksKeyStore {
 		ttl = defaultJWKSCacheTTL
 	}
 	var transport http.RoundTripper = http.DefaultTransport
+	var ownedTr *http.Transport
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		cloned := base.Clone()
 		cloned.MaxIdleConnsPerHost = 16
 		transport = cloned
+		ownedTr = cloned
 	}
 	return &jwksKeyStore{
 		url:           jwksURL,
 		ttl:           ttl,
 		minRefreshGap: defaultJWKSMinRefreshGap,
 		maxStaleAge:   defaultJWKSMaxStaleAge,
+		ownedTr:       ownedTr,
 		client: &http.Client{
 			Timeout:   jwksFetchTimeout,
 			Transport: transport,
@@ -102,15 +106,19 @@ func newJWKSKeyStore(jwksURL string, ttl time.Duration) *jwksKeyStore {
 	}
 }
 
+func (s *jwksKeyStore) Close() {
+	if s != nil && s.ownedTr != nil {
+		s.ownedTr.CloseIdleConnections()
+	}
+}
+
 func (s *jwksKeyStore) Lookup(ctx context.Context, kid, alg string) (crypto.PublicKey, error) {
 	now := time.Now()
 	if key, ok := s.lookupCached(kid, alg, now); ok {
 		return key, nil
 	}
 
-	// 缓存过期或遇到未知 kid（可能密钥轮换），触发限频单飞刷新。
 	if err := s.refresh(ctx, kid != ""); err != nil {
-		// 若远端临时不可用且旧缓存仍在最大宽限期内，允许有限降级；超过 maxStaleAge 则拒绝旧密钥。
 		if key, ok := s.lookupStale(kid, alg, time.Now()); ok {
 			return key, nil
 		}
@@ -158,7 +166,6 @@ func (s *jwksKeyStore) matchLocked(kid, alg string) (crypto.PublicKey, bool) {
 		}
 		return matched, matched != nil
 	}
-	// Token 未携带 kid 时，仅当 JWKS 中只有一个与算法兼容的密钥时允许匹配，避免歧义。
 	var matched crypto.PublicKey
 	for _, entry := range s.keys {
 		if (entry.alg == "" || entry.alg == alg) && keyMatchesAlgorithm(entry.key, alg) {
@@ -174,7 +181,6 @@ func (s *jwksKeyStore) matchLocked(kid, alg string) (crypto.PublicKey, bool) {
 func (s *jwksKeyStore) refresh(ctx context.Context, forceOnMiss bool) error {
 	s.mu.Lock()
 	now := time.Now()
-	// 无论上次刷新成功还是失败，距上次尝试未超过冷却间隔时不再重复冲击远端 JWKS。
 	if !s.lastAttempt.IsZero() && now.Sub(s.lastAttempt) < s.minRefreshGap {
 		if !s.expiresAt.IsZero() && now.Before(s.expiresAt) {
 			s.mu.Unlock()
@@ -203,7 +209,6 @@ func (s *jwksKeyStore) refresh(ctx context.Context, forceOnMiss bool) error {
 	s.inFlight = call
 	s.mu.Unlock()
 
-	// 使用 context.WithoutCancel 隔离首个请求的取消信号，防止恶意建连即断导致全部等待请求失败。
 	var keys []cachedJWK
 	var byKid map[string][]cachedJWK
 	var err error

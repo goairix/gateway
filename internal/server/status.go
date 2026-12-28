@@ -8,8 +8,9 @@ import (
 	"runtime/metrics"
 	"time"
 
-	"github.com/goairix/gateway/internal/discovery"
+	"github.com/goairix/gateway/internal/auth"
 	"github.com/goairix/gateway/internal/config"
+	"github.com/goairix/gateway/internal/discovery"
 	"github.com/goairix/gateway/internal/proxy"
 )
 
@@ -32,10 +33,11 @@ type RouteStatus struct {
 }
 
 type servingState struct {
-	traffic   *trafficHistory
-	handler   http.Handler
-	mirrorers []*proxy.Mirrorer
-	status    RouteStatus
+	traffic     *trafficHistory
+	handler     http.Handler
+	mirrorers   []*proxy.Mirrorer
+	authClosers []auth.Closer
+	status      RouteStatus
 }
 
 func (s *Server) activate(cfg *config.Config) {
@@ -49,7 +51,7 @@ func (s *Server) activate(cfg *config.Config) {
 			traffic = &trafficHistory{startedAt: time.Now().UTC()}
 		}
 	}
-	handler, mirrorers := s.buildHandler(cfg, traffic)
+	handler, mirrorers, authClosers := s.buildHandler(cfg, traffic)
 	prefix := cfg.Server.EffectiveRoutePrefix()
 	controls := cfg.ServiceControls
 	if controls == nil {
@@ -63,7 +65,12 @@ func (s *Server) activate(cfg *config.Config) {
 		Routes:          config.SummarizeRoutes(cfg.Routes),
 		AppliedAt:       time.Now().UTC(),
 	}
-	s.handler.Store(&servingState{handler: handler, mirrorers: mirrorers, status: status, traffic: traffic})
+	prev := s.handler.Swap(&servingState{handler: handler, mirrorers: mirrorers, authClosers: authClosers, status: status, traffic: traffic})
+	if prev != nil {
+		for _, c := range prev.authClosers {
+			_ = c.Close()
+		}
+	}
 }
 
 // StatusHandler is mounted only on the opt-in management listener.

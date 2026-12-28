@@ -15,6 +15,7 @@ gateway/
 │   ├── gateway-admin/          # 控制面运维台（嵌入式 React SPA + etcd 发布/回滚/巡检）
 │   └── registry-preflight/     # HTTP / gRPC 注册中心前缀冲突预检工具
 ├── internal/
+│   ├── auth/                   # 统一认证抽象（Authenticator/Driver 注册表）及内置驱动（jwt/jwks、api_key、oauth2）
 │   ├── discovery/              # 服务发现抽象、快照缓存与驱动注册表
 │   │   ├── etcd/               # etcd 后端子包（复用 goairix/registry/backend/etcd，支持 TLS）
 │   │   ├── consul/             # Consul 后端子包（Catalog + Health Blocking Query）

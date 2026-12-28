@@ -144,12 +144,14 @@ type RequestSignConfig struct {
 	MaxBodySize     int64  `mapstructure:"max_body_size"`    // 签名验签允许缓冲的最大请求体字节数，默认 10MiB
 }
 
-// AuthSchemeConfig 认证方案配置
+// AuthSchemeConfig 认证方案配置。
+// 内置支持 jwt / api_key / oauth2；项目新增自定义认证驱动时，配置中除上述字段外的任意键会自动落入 Options。
 type AuthSchemeConfig struct {
-	Type   string        `mapstructure:"type"`
-	JWT    *JWTConfig    `mapstructure:"jwt,omitempty"`
-	APIKey *APIKeyConfig `mapstructure:"api_key,omitempty"`
-	OAuth2 *OAuth2Config `mapstructure:"oauth2,omitempty"`
+	Type    string         `mapstructure:"type"`
+	JWT     *JWTConfig     `mapstructure:"jwt,omitempty"`
+	APIKey  *APIKeyConfig  `mapstructure:"api_key,omitempty"`
+	OAuth2  *OAuth2Config  `mapstructure:"oauth2,omitempty"`
+	Options map[string]any `mapstructure:",remain"`
 }
 
 // JWTConfig JWT认证配置（支持对称 HS* 与非对称 RS*/ES*/EdDSA + JWKS 自动轮转）

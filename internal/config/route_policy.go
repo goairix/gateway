@@ -12,9 +12,35 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"golang.org/x/net/http/httpguts"
 )
+
+var (
+	authValidatorMu sync.RWMutex
+	authValidators  = make(map[string]func(AuthSchemeConfig) bool)
+)
+
+// RegisterAuthValidator 注册自定义认证方案类型的配置校验函数（由 internal/auth.Register 自动调用）。
+func RegisterAuthValidator(schemeType string, validate func(AuthSchemeConfig) bool) {
+	key := strings.ToLower(strings.TrimSpace(schemeType))
+	if key == "" || validate == nil {
+		return
+	}
+	authValidatorMu.Lock()
+	authValidators[key] = validate
+	authValidatorMu.Unlock()
+}
+
+// IsRegisteredAuthType 判断某个自定义认证类型是否已通过驱动注册。
+func IsRegisteredAuthType(schemeType string) bool {
+	key := strings.ToLower(strings.TrimSpace(schemeType))
+	authValidatorMu.RLock()
+	_, ok := authValidators[key]
+	authValidatorMu.RUnlock()
+	return ok
+}
 
 // RequiresScheme reports whether the route or any subpath uses an authentication handler.
 func (a *RouteAuthConfig) RequiresScheme() bool {
@@ -110,6 +136,13 @@ func (s AuthSchemeConfig) Usable() bool {
 		u, err := url.Parse(s.OAuth2.IntrospectEndpoint)
 		return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != ""
 	default:
+		key := strings.ToLower(strings.TrimSpace(s.Type))
+		authValidatorMu.RLock()
+		validate := authValidators[key]
+		authValidatorMu.RUnlock()
+		if validate != nil {
+			return validate(s)
+		}
 		return false
 	}
 }
@@ -163,8 +196,8 @@ func (cfg *Config) validateRoutePolicies() error {
 					return fmt.Errorf("routes[%d].middleware.rate_limit: key_by=claim 要求路由启用 JWT 或 OAuth2 认证", i)
 				}
 				scheme, ok := cfg.AuthSchemes[route.Middleware.Auth.Scheme]
-				if !ok || (scheme.Type != "jwt" && scheme.Type != "oauth2") {
-					return fmt.Errorf("routes[%d].middleware.rate_limit: key_by=claim 仅支持 JWT 或 OAuth2 认证方案", i)
+				if !ok || (scheme.Type != "jwt" && scheme.Type != "oauth2" && !IsRegisteredAuthType(scheme.Type)) {
+					return fmt.Errorf("routes[%d].middleware.rate_limit: key_by=claim 需要路由配置支持 Claims 的认证方案", i)
 				}
 			default:
 				return fmt.Errorf("routes[%d].middleware.rate_limit.key_by: 无效的限流维度 %q（仅支持 ip/header/claim）", i, limit.KeyBy)

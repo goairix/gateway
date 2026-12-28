@@ -292,7 +292,104 @@ auth_schemes:
 ```
 网关使用常量时间比对校验密钥；若未配置任何有效密钥，启动和路由校验会直接拒绝（Fail-Closed）。
 
-### 4.2 请求签名（RequestSign v1 规范）
+### 4.4 项目自定义认证方式（单文件扩展指南）
+
+当按项目派生独立网关仓库需要实现专属认证方式（如企业 SSO Cookie、微信小程序 Token、Redis 会话校验等）时，只需在 `internal/auth/` 下新增一个 `.go` 文件实现 `auth.Authenticator` 与 `auth.Driver` 接口并在 `init()` 注册，**无需修改 `internal/config`、`internal/middleware`、`internal/server` 或 `gateway-admin`**：
+
+```go
+package auth
+
+import (
+	"errors"
+	"net/http"
+
+	"github.com/goairix/gateway/internal/config"
+)
+
+func init() {
+	Register("project_sso", projectSSODriver{})
+}
+
+type projectSSOConfig struct {
+	Header string `mapstructure:"header"`
+	Secret string `mapstructure:"secret"`
+}
+
+type projectSSODriver struct{}
+
+func (projectSSODriver) Validate(scheme config.AuthSchemeConfig) error {
+	var cfg projectSSOConfig
+	if err := DecodeOptions(scheme, &cfg); err != nil {
+		return err
+	}
+	if cfg.Header == "" || cfg.Secret == "" {
+		return errors.New("project_sso 缺少 header 或 secret")
+	}
+	return nil
+}
+
+func (projectSSODriver) Build(scheme config.AuthSchemeConfig) (Authenticator, error) {
+	var cfg projectSSOConfig
+	if err := DecodeOptions(scheme, &cfg); err != nil {
+		return nil, err
+	}
+	return &projectSSOAuth{cfg: cfg}, nil
+}
+
+type projectSSOAuth struct{ cfg projectSSOConfig }
+
+// ManagedHeaders 声明由认证器注入上游的头，网关中间件入口会无条件清除客户端伪造的同名头。
+func (a *projectSSOAuth) ManagedHeaders() []string { return []string{"X-User-Id", "X-Tenant-Id"} }
+
+// 可选实现 CacheBypassProvider：声明读取凭据的入站头，自动绕过热点 GET 响应缓存。
+func (a *projectSSOAuth) BypassCacheHeaders() []string { return []string{a.cfg.Header} }
+
+// 可选实现 Closer：若持有 Redis / DB / HTTP 连接池，在配置热更新和网关停机时自动调用释放。
+// func (a *projectSSOAuth) Close() error { ... }
+
+func (a *projectSSOAuth) Authenticate(r *http.Request) (*Identity, error) {
+	token := r.Header.Get(a.cfg.Header)
+	if token == "" {
+		return nil, nil // 返回 (nil, nil) 表示未提供凭据，由中间件按 optional/required 决策
+	}
+	// TODO: 校验 token；失败可返回 ErrUnauthorized / ErrForbidden / ErrUnavailable 或自定义 JSON *StatusError
+	return &Identity{
+		Subject: "u-1001",
+		Claims:  map[string]string{"uid": "u-1001"},
+		Headers: map[string]string{"X-User-Id": "u-1001", "X-Tenant-Id": "t-1"},
+	}, nil
+}
+```
+
+对应 `gateway.yaml` 直接按注册的 `type` 指定即可：
+
+```yaml
+auth_schemes:
+  corp_sso:
+    type: "project_sso"
+    project_sso:
+      header: "X-SSO-Token"
+      secret: "${SSO_SECRET}"
+
+routes:
+  - name: "orders"
+    prefix: "/api/orders"
+    service: "order-service"
+    middleware:
+      auth:
+        scheme: "corp_sso"
+        mode: "required"
+        rules:
+          - path: "/public/*"
+            mode: "none"
+      rate_limit:
+        enabled: true
+        qps: 100
+        key_by: "claim"          # 自动读取 Identity.Claims["uid"]，防客户端伪造
+        key_name: "uid"
+```
+
+### 4.5 请求签名（RequestSign v1 规范）
 启用 `request_sign` 后，客户端必须按以下规范字符串计算 HMAC（默认 `hmac-sha256`，可选 `hmac-sha512`）：
 
 ```text

@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/goairix/gateway/internal/admin"
+	// 注册所有内置及项目自定义认证驱动的校验器，使管理端自动识别自定义认证方案。
+	_ "github.com/goairix/gateway/internal/auth"
 )
 
 func main() {

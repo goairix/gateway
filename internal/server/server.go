@@ -13,8 +13,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/goairix/gateway/internal/discovery"
+	"github.com/goairix/gateway/internal/auth"
 	"github.com/goairix/gateway/internal/config"
+	"github.com/goairix/gateway/internal/discovery"
 	"github.com/goairix/gateway/internal/health"
 	"github.com/goairix/gateway/internal/middleware"
 	"github.com/goairix/gateway/internal/proxy"
@@ -129,10 +130,26 @@ func (s *Server) ReloadApplied(newCfg *config.Config) ([]string, error) {
 }
 
 // buildHandler 根据配置构建完整的请求处理管线
-func (s *Server) buildHandler(cfg *config.Config, traffic *trafficHistory) (http.Handler, []*proxy.Mirrorer) {
+func (s *Server) buildHandler(cfg *config.Config, traffic *trafficHistory) (http.Handler, []*proxy.Mirrorer, []auth.Closer) {
 	s.dispatcher.SetAllowedOrigins(cfg.CORS.AllowedOrigins)
 	s.dispatcher.ResetTLSTransports()
 	ipExtractor := middleware.NewClientIPExtractor(cfg.Server.TrustedProxies)
+
+	// 按认证方案维度预构建 Authenticator（多条路由共享同一认证器、JWKS 缓存与连接池）。
+	authenticators := make(map[string]auth.Authenticator, len(cfg.AuthSchemes))
+	authErrors := make(map[string]error)
+	var authClosers []auth.Closer
+	for name, scheme := range cfg.AuthSchemes {
+		a, err := auth.Build(scheme)
+		if err != nil {
+			authErrors[name] = err
+			continue
+		}
+		authenticators[name] = a
+		if c, ok := a.(auth.Closer); ok {
+			authClosers = append(authClosers, c)
+		}
+	}
 
 	r := router.New(cfg.Routes)
 	prefix := cfg.Server.EffectiveRoutePrefix()
@@ -140,7 +157,7 @@ func (s *Server) buildHandler(cfg *config.Config, traffic *trafficHistory) (http
 	handlers := make(map[*config.RouteConfig]http.Handler, len(cfg.Routes))
 	var mirrorers []*proxy.Mirrorer
 	for route := range r.Routes {
-		h, m := s.routeHandler(cfg, route, lookup, ipExtractor)
+		h, m := s.routeHandler(cfg, route, lookup, ipExtractor, authenticators, authErrors)
 		handlers[route] = h
 		if m != nil {
 			mirrorers = append(mirrorers, m)
@@ -214,7 +231,7 @@ func (s *Server) buildHandler(cfg *config.Config, traffic *trafficHistory) (http
 		})
 	}
 	mux.Handle("/", handler)
-	return mux, mirrorers
+	return mux, mirrorers, authClosers
 }
 
 // Start 启动 HTTP(S) 服务器
@@ -248,6 +265,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if state := s.handler.Load(); state != nil {
 		for _, m := range state.mirrorers {
 			m.WaitContext(ctx)
+		}
+		for _, c := range state.authClosers {
+			_ = c.Close()
 		}
 	}
 	return errors.Join(httpErr, wsErr)
@@ -319,7 +339,7 @@ func (s *Server) newRouteBalancers(route *config.RouteConfig, ipExtractor *middl
 	}
 }
 
-func (s *Server) routeHandler(cfg *config.Config, route *config.RouteConfig, lookup lookupInstances, ipExtractor *middleware.ClientIPExtractor) (http.Handler, *proxy.Mirrorer) {
+func (s *Server) routeHandler(cfg *config.Config, route *config.RouteConfig, lookup lookupInstances, ipExtractor *middleware.ClientIPExtractor, authenticators map[string]auth.Authenticator, authErrors map[string]error) (http.Handler, *proxy.Mirrorer) {
 	getBalancer := s.newRouteBalancers(route, ipExtractor)
 	usesWeighted := route.LoadBalancer == "weighted" || (route.SlowStart > 0 && (route.LoadBalancer == "" || route.LoadBalancer == "round_robin"))
 	maxSize := cfg.Server.MaxRequestBodySize
@@ -406,7 +426,7 @@ func (s *Server) routeHandler(cfg *config.Config, route *config.RouteConfig, loo
 	// 先执行路由级安全与流量中间件（IPFilter / Bulkhead / RateLimit / Auth / RequestSign / Compression / Cache / Rewrite），
 	// 再执行上游实例选择与 LeastConn 占槽，避免未认证或被限流请求探测后端或耗尽连接槽。
 	var handler http.Handler = upstreamHandler
-	if wrap := buildPostRouteMiddleware(cfg, route, ipExtractor); wrap != nil {
+	if wrap := buildPostRouteMiddleware(cfg, route, ipExtractor, authenticators, authErrors); wrap != nil {
 		handler = wrap(handler)
 	}
 	if maxSize > 0 {
@@ -423,7 +443,7 @@ func (s *Server) routeHandler(cfg *config.Config, route *config.RouteConfig, loo
 }
 
 // buildPostRouteMiddleware 构建路由级中间件链
-func buildPostRouteMiddleware(cfg *config.Config, route *config.RouteConfig, ipExtractor *middleware.ClientIPExtractor) middleware.Middleware {
+func buildPostRouteMiddleware(cfg *config.Config, route *config.RouteConfig, ipExtractor *middleware.ClientIPExtractor, authenticators map[string]auth.Authenticator, authErrors map[string]error) middleware.Middleware {
 	var mws []middleware.Middleware
 
 	// 路由级 IP 过滤
@@ -437,7 +457,7 @@ func buildPostRouteMiddleware(cfg *config.Config, route *config.RouteConfig, ipE
 	}
 
 	// 按 IP / Header 维度的限流放在认证之前，防止暴力破解认证接口；
-	// 按 Claim 维度的限流放在认证之后，以读取网关注入的身份 Claim 头。
+	// 按 Claim 维度的限流放在认证之后，以读取网关注入的身份 Claim。
 	rateLimitAfterAuth := false
 	if route.Middleware.RateLimit != nil && route.Middleware.RateLimit.Enabled {
 		if strings.EqualFold(strings.TrimSpace(route.Middleware.RateLimit.KeyBy), "claim") {
@@ -447,15 +467,20 @@ func buildPostRouteMiddleware(cfg *config.Config, route *config.RouteConfig, ipE
 		}
 	}
 
-	// 认证（若路由要求认证但方案缺失，fail-closed 返回 500 而非静默跳过）
+	// 认证（若路由要求认证但方案缺失或初始化失败，fail-closed 返回 500 而非静默跳过）
+	var routeAuthenticator auth.Authenticator
 	if route.Middleware.Auth != nil {
-		scheme, ok := cfg.AuthSchemes[route.Middleware.Auth.Scheme]
-		if ok {
-			mws = append(mws, middleware.NewAuth(scheme, *route.Middleware.Auth, route.Prefix))
+		if a, ok := authenticators[route.Middleware.Auth.Scheme]; ok {
+			routeAuthenticator = a
+			mws = append(mws, middleware.NewAuthWithAuthenticator(a, *route.Middleware.Auth, route.Prefix))
 		} else if route.Middleware.Auth.RequiresScheme() {
+			msg := "认证方案配置缺失"
+			if err := authErrors[route.Middleware.Auth.Scheme]; err != nil {
+				msg = err.Error()
+			}
 			mws = append(mws, func(http.Handler) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-					http.Error(w, "认证方案配置缺失", http.StatusInternalServerError)
+					http.Error(w, msg, http.StatusInternalServerError)
 				})
 			})
 		}
@@ -475,9 +500,9 @@ func buildPostRouteMiddleware(cfg *config.Config, route *config.RouteConfig, ipE
 		mws = append(mws, middleware.NewCompression(*route.Middleware.Compression))
 	}
 
-	// 热点 GET 响应缓存（仅限普通 HTTP 路由，自动绕过自定义鉴权头、请求签名头及条件灰度请求头，防跨用户泄露）
+	// 热点 GET 响应缓存（仅限普通 HTTP 路由，自动绕过认证凭据头、请求签名头及条件灰度请求头，防跨用户泄露）
 	if route.Middleware.Cache != nil && route.Middleware.Cache.Enabled && route.Type != "websocket" && route.Type != "sse" {
-		mws = append(mws, middleware.NewResponseCache(*route.Middleware.Cache, collectCacheBypassHeaders(cfg, route)...))
+		mws = append(mws, middleware.NewResponseCache(*route.Middleware.Cache, collectCacheBypassHeaders(cfg, route, routeAuthenticator)...))
 	}
 
 	// 请求与响应重写
@@ -491,35 +516,12 @@ func buildPostRouteMiddleware(cfg *config.Config, route *config.RouteConfig, ipE
 	return middleware.Chain(mws...)
 }
 
-func collectCacheBypassHeaders(cfg *config.Config, route *config.RouteConfig) []string {
+func collectCacheBypassHeaders(cfg *config.Config, route *config.RouteConfig, routeAuth auth.Authenticator) []string {
 	var headers []string
-	if route.Middleware.Auth != nil {
-		if scheme, ok := cfg.AuthSchemes[route.Middleware.Auth.Scheme]; ok {
-			switch scheme.Type {
-			case "jwt":
-				if scheme.JWT != nil {
-					if scheme.JWT.Header != "" {
-						headers = append(headers, scheme.JWT.Header)
-					}
-					for _, h := range scheme.JWT.ClaimsToHeaders {
-						if h != "" {
-							headers = append(headers, h)
-						}
-					}
-				}
-			case "api_key":
-				if scheme.APIKey != nil && scheme.APIKey.Header != "" {
-					headers = append(headers, scheme.APIKey.Header)
-				}
-			case "oauth2":
-				if scheme.OAuth2 != nil {
-					for _, h := range scheme.OAuth2.ClaimsToHeaders {
-						if h != "" {
-							headers = append(headers, h)
-						}
-					}
-				}
-			}
+	if routeAuth != nil {
+		headers = append(headers, routeAuth.ManagedHeaders()...)
+		if bp, ok := routeAuth.(auth.CacheBypassProvider); ok {
+			headers = append(headers, bp.BypassCacheHeaders()...)
 		}
 	}
 	if route.Middleware.RequestSign != nil && route.Middleware.RequestSign.Enabled {

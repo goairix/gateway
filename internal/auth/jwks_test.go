@@ -1,4 +1,4 @@
-package middleware
+package auth
 
 import (
 	"crypto/ecdsa"
@@ -98,12 +98,10 @@ func TestJWTAuthAsymmetricPEM_RS256_ES256_EdDSA(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := tc.jwtCfg
-			scheme := config.AuthSchemeConfig{Type: "jwt", JWT: &cfg}
-			var gotUser string
-			h := NewAuth(scheme, config.RouteAuthConfig{Scheme: "s", Mode: "required"}, "/api")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				gotUser = r.Header.Get("X-User-Id")
-				w.WriteHeader(http.StatusOK)
-			}))
+			a, err := Build(config.AuthSchemeConfig{Type: "jwt", JWT: &cfg})
+			if err != nil {
+				t.Fatalf("Build jwt authenticator: %v", err)
+			}
 
 			claims := jwt.MapClaims{
 				"sub": "u-42",
@@ -111,21 +109,18 @@ func TestJWTAuthAsymmetricPEM_RS256_ES256_EdDSA(t *testing.T) {
 				"aud": []string{"api-gateway"},
 				"exp": time.Now().Add(time.Hour).Unix(),
 			}
-			tok := jwt.NewWithClaims(tc.method, claims)
-			signed, err := tok.SignedString(tc.priv)
+			signed, err := jwt.NewWithClaims(tc.method, claims).SignedString(tc.priv)
 			if err != nil {
 				t.Fatal(err)
 			}
 
 			req := httptest.NewRequest(http.MethodGet, "/api/orders", nil)
 			req.Header.Set("Authorization", "Bearer "+signed)
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
-			if rec.Code != http.StatusOK || gotUser != "u-42" {
-				t.Fatalf("status=%d user=%q, want 200 u-42", rec.Code, gotUser)
+			id, err := a.Authenticate(req)
+			if err != nil || id == nil || id.Headers["X-User-Id"] != "u-42" {
+				t.Fatalf("Authenticate id=%+v err=%v, want X-User-Id=u-42", id, err)
 			}
 
-			// Verify wrong issuer is rejected when issuer is configured
 			if cfg.Issuer != "" {
 				badClaims := jwt.MapClaims{
 					"sub": "u-42",
@@ -136,10 +131,8 @@ func TestJWTAuthAsymmetricPEM_RS256_ES256_EdDSA(t *testing.T) {
 				badSigned, _ := jwt.NewWithClaims(tc.method, badClaims).SignedString(tc.priv)
 				badReq := httptest.NewRequest(http.MethodGet, "/api/orders", nil)
 				badReq.Header.Set("Authorization", "Bearer "+badSigned)
-				badRec := httptest.NewRecorder()
-				h.ServeHTTP(badRec, badReq)
-				if badRec.Code != http.StatusUnauthorized {
-					t.Fatalf("wrong issuer status=%d, want 401", badRec.Code)
+				if _, err := a.Authenticate(badReq); err == nil {
+					t.Fatalf("wrong issuer should fail")
 				}
 			}
 		})
@@ -180,6 +173,7 @@ func TestJWTAuthJWKSAutoRefreshAndKeyRotation(t *testing.T) {
 	defer srv.Close()
 
 	store := newJWKSKeyStore(srv.URL, time.Minute)
+	defer store.Close()
 	store.minRefreshGap = 5 * time.Millisecond
 
 	signWith := func(kid string, priv *rsa.PrivateKey) string {
@@ -195,12 +189,10 @@ func TestJWTAuthJWKSAutoRefreshAndKeyRotation(t *testing.T) {
 		return s
 	}
 
-	// First lookup caches k1
 	key1, err := store.Lookup(t.Context(), "k1", "RS256")
 	if err != nil || key1 == nil {
 		t.Fatalf("lookup k1 failed: %v", err)
 	}
-	// Second lookup hits cache without fetching
 	if _, err := store.Lookup(t.Context(), "k1", "RS256"); err != nil {
 		t.Fatalf("cached lookup k1 failed: %v", err)
 	}
@@ -208,11 +200,9 @@ func TestJWTAuthJWKSAutoRefreshAndKeyRotation(t *testing.T) {
 		t.Fatalf("expected 1 JWKS fetch, got %d", fetches.Load())
 	}
 
-	// Rotate key on server and wait past minRefreshGap
 	rotated.Store(true)
 	time.Sleep(10 * time.Millisecond)
 
-	// Lookup k2 triggers refresh and succeeds
 	key2, err := store.Lookup(t.Context(), "k2", "RS256")
 	if err != nil || key2 == nil {
 		t.Fatalf("lookup rotated k2 failed: %v", err)
@@ -221,8 +211,7 @@ func TestJWTAuthJWKSAutoRefreshAndKeyRotation(t *testing.T) {
 		t.Fatalf("expected 2 JWKS fetches after rotation, got %d", fetches.Load())
 	}
 
-	// Full middleware end-to-end check with JWKS URL
-	scheme := config.AuthSchemeConfig{
+	a, err := Build(config.AuthSchemeConfig{
 		Type: "jwt",
 		JWT: &config.JWTConfig{
 			Algorithms:      []string{"RS256"},
@@ -230,17 +219,18 @@ func TestJWTAuthJWKSAutoRefreshAndKeyRotation(t *testing.T) {
 			JWKSCacheTTL:    time.Minute,
 			ClaimsToHeaders: map[string]string{"sub": "X-User-Id"},
 		},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	h := NewAuth(scheme, config.RouteAuthConfig{Scheme: "jwks", Mode: "required"}, "/api")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Seen-User", r.Header.Get("X-User-Id"))
-		w.WriteHeader(http.StatusOK)
-	}))
+	if closer, ok := a.(Closer); ok {
+		defer closer.Close()
+	}
 
 	req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
 	req.Header.Set("Authorization", "Bearer "+signWith("k2", rsa2))
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || rec.Header().Get("X-Seen-User") != "user-k2" {
-		t.Fatalf("JWKS middleware status=%d seen=%q", rec.Code, rec.Header().Get("X-Seen-User"))
+	id, err := a.Authenticate(req)
+	if err != nil || id == nil || id.Headers["X-User-Id"] != "user-k2" {
+		t.Fatalf("JWKS Authenticate id=%+v err=%v", id, err)
 	}
 }
