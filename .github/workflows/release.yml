@@ -42,9 +42,20 @@ jobs:
           ref: ${{ (github.event_name == 'workflow_dispatch' && inputs.notes_only) && github.ref || env.TAG }}
           fetch-depth: 0
 
+      - name: Prepare release helper script
+        id: helper
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            git show "${GITHUB_SHA}:.github/scripts/release.sh" > "${RUNNER_TEMP}/release.sh"
+            chmod +x "${RUNNER_TEMP}/release.sh"
+            echo "script=${RUNNER_TEMP}/release.sh" >> "$GITHUB_OUTPUT"
+          else
+            echo "script=.github/scripts/release.sh" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Resolve tag metadata and generate release notes
         id: meta
-        run: bash .github/scripts/release.sh resolve
+        run: bash "${{ steps.helper.outputs.script }}" resolve
 
       - name: Setup Go
         if: ${{ env.NOTES_ONLY != '1' }}
@@ -63,9 +74,9 @@ jobs:
       - name: Create or update GitHub Release
         env:
           NOTES_FILE: ${{ steps.meta.outputs.notes_file }}
-        run: bash .github/scripts/release.sh publish
+        run: bash "${{ steps.helper.outputs.script }}" publish
 
       - name: Warm Go module proxy
         if: ${{ env.NOTES_ONLY != '1' }}
         continue-on-error: true
-        run: bash .github/scripts/release.sh warm
+        run: bash "${{ steps.helper.outputs.script }}" warm

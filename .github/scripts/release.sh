@@ -32,10 +32,14 @@ cmd_resolve() {
   resolve_module
   local notes_file="${RUNNER_TEMP:-/tmp}/release-notes.md"
   local prev_tag
-  # 按版本号降序找到紧邻 TAG 之前的上一个版本，确保历史 tag 重跑 release notes 时区间准确。
+  # 按版本号降序找到紧邻 TAG 之前的上一个版本；若 TAG 本身是最早版本则 prev_tag 为空（不回退取最新 tag）。
   prev_tag="$(git tag --list "${TAG_PREFIX}*" --sort=-v:refname | awk -v cur="$TAG" 'found { print; exit } $0 == cur { found = 1 }' || true)"
-  if [[ -z "$prev_tag" ]]; then
-    prev_tag="$(git tag --list "${TAG_PREFIX}*" --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
+
+  local pathspecs=()
+  if [[ "$MODULE_DIR" == "sdk" ]]; then
+    pathspecs=(sdk ':(exclude)sdk/etcd' ':(exclude)sdk/consul' ':(exclude)sdk/nacos' ':(exclude)sdk/k8s')
+  else
+    pathspecs=("${MODULE_DIR}")
   fi
 
   {
@@ -45,6 +49,7 @@ cmd_resolve() {
     echo '```bash'
     if [[ "$MODULE_DIR" == "." ]]; then
       echo "go install ${MODULE_PATH}/cmd/gateway@${VERSION}"
+      echo "go install ${MODULE_PATH}/cmd/gateway-admin@${VERSION}"
     else
       echo "go get ${MODULE_PATH}@${VERSION}"
     fi
@@ -52,12 +57,12 @@ cmd_resolve() {
     echo ""
     echo "### Changes"
     if [[ -n "$prev_tag" ]]; then
-      git log --pretty=format:'- %s (%h)' "${prev_tag}..${TAG}" -- "${MODULE_DIR}"
+      git log --pretty=format:'- %s (%h)' "${prev_tag}..${TAG}" -- "${pathspecs[@]}"
       echo ""
       echo ""
       echo "**Full Changelog**: ${REPO_URL}/compare/${prev_tag}...${TAG}"
     else
-      git log --pretty=format:'- %s (%h)' -n 30 "${TAG}" -- "${MODULE_DIR}"
+      git log --pretty=format:'- %s (%h)' -n 30 "${TAG}" -- "${pathspecs[@]}"
       echo ""
     fi
   } > "$notes_file"
