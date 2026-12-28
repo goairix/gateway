@@ -1,6 +1,11 @@
 package config
 
 import (
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"net"
 	"net/url"
@@ -18,6 +23,28 @@ func (a *RouteAuthConfig) RequiresScheme() bool {
 	}))
 }
 
+func isValidPublicKeyPEM(raw string) bool {
+	block, _ := pem.Decode([]byte(raw))
+	if block == nil {
+		return false
+	}
+	if pub, err := x509.ParsePKIXPublicKey(block.Bytes); err == nil {
+		switch pub.(type) {
+		case *rsa.PublicKey, *ecdsa.PublicKey, ed25519.PublicKey:
+			return true
+		default:
+			return false
+		}
+	}
+	if _, err := x509.ParsePKCS1PublicKey(block.Bytes); err == nil {
+		return true
+	}
+	if _, err := x509.ParseCertificate(block.Bytes); err == nil {
+		return true
+	}
+	return false
+}
+
 // Usable reports whether this scheme can be evaluated by the gateway's authentication middleware.
 func (s AuthSchemeConfig) Usable() bool {
 	switch s.Type {
@@ -26,11 +53,25 @@ func (s AuthSchemeConfig) Usable() bool {
 		if j == nil || (j.Header != "" && !httpguts.ValidHeaderFieldName(j.Header)) || len(j.Algorithms) == 0 {
 			return false
 		}
+		for _, hdr := range j.ClaimsToHeaders {
+			if !httpguts.ValidHeaderFieldName(hdr) {
+				return false
+			}
+		}
 		hasHMAC := strings.TrimSpace(j.Secret) != ""
-		hasAsymmetric := strings.TrimSpace(j.PublicKeyPEM) != "" || strings.TrimSpace(j.PublicKeyFile) != ""
+		hasAsymmetric := false
+		if strings.TrimSpace(j.PublicKeyPEM) != "" {
+			if !isValidPublicKeyPEM(j.PublicKeyPEM) {
+				return false
+			}
+			hasAsymmetric = true
+		}
+		if strings.TrimSpace(j.PublicKeyFile) != "" {
+			hasAsymmetric = true
+		}
 		if strings.TrimSpace(j.JWKSURL) != "" {
 			u, err := url.Parse(j.JWKSURL)
-			if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
+			if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil {
 				return false
 			}
 			hasAsymmetric = true
@@ -60,6 +101,11 @@ func (s AuthSchemeConfig) Usable() bool {
 	case "oauth2":
 		if s.OAuth2 == nil {
 			return false
+		}
+		for _, hdr := range s.OAuth2.ClaimsToHeaders {
+			if !httpguts.ValidHeaderFieldName(hdr) {
+				return false
+			}
 		}
 		u, err := url.Parse(s.OAuth2.IntrospectEndpoint)
 		return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != ""
@@ -104,9 +150,21 @@ func (cfg *Config) validateRoutePolicies() error {
 			}
 			switch strings.ToLower(strings.TrimSpace(limit.KeyBy)) {
 			case "", "ip":
-			case "header", "claim":
-				if strings.TrimSpace(limit.KeyName) == "" {
-					return fmt.Errorf("routes[%d].middleware.rate_limit.key_name: key_by=%s 时必须指定 key_name", i, limit.KeyBy)
+			case "header":
+				if strings.TrimSpace(limit.KeyName) == "" || !httpguts.ValidHeaderFieldName(strings.TrimSpace(limit.KeyName)) {
+					return fmt.Errorf("routes[%d].middleware.rate_limit.key_name: key_by=header 时必须指定合法请求头名", i)
+				}
+			case "claim":
+				keyName := strings.TrimSpace(limit.KeyName)
+				if keyName == "" {
+					return fmt.Errorf("routes[%d].middleware.rate_limit.key_name: key_by=claim 时必须指定 key_name", i)
+				}
+				if route.Middleware.Auth == nil || !route.Middleware.Auth.RequiresScheme() {
+					return fmt.Errorf("routes[%d].middleware.rate_limit: key_by=claim 要求路由启用 JWT 或 OAuth2 认证", i)
+				}
+				scheme, ok := cfg.AuthSchemes[route.Middleware.Auth.Scheme]
+				if !ok || (scheme.Type != "jwt" && scheme.Type != "oauth2") {
+					return fmt.Errorf("routes[%d].middleware.rate_limit: key_by=claim 仅支持 JWT 或 OAuth2 认证方案", i)
 				}
 			default:
 				return fmt.Errorf("routes[%d].middleware.rate_limit.key_by: 无效的限流维度 %q（仅支持 ip/header/claim）", i, limit.KeyBy)
@@ -115,17 +173,61 @@ func (cfg *Config) validateRoutePolicies() error {
 		if conc := route.Middleware.Concurrency; conc != nil && conc.Enabled && conc.MaxConcurrent <= 0 {
 			return fmt.Errorf("routes[%d].middleware.concurrency.max_concurrent: 必须大于 0", i)
 		}
-		if rw := route.Middleware.Rewrite; rw != nil && rw.PathRegex != "" {
-			if _, err := regexp.Compile(rw.PathRegex); err != nil {
-				return fmt.Errorf("routes[%d].middleware.rewrite.path_regex: 正则表达式无效: %w", i, err)
+		if comp := route.Middleware.Compression; comp != nil && comp.Enabled {
+			if comp.MinLength < 0 {
+				return fmt.Errorf("routes[%d].middleware.compression.min_length: 不能为负", i)
+			}
+			if comp.Level < -1 || comp.Level > 9 {
+				return fmt.Errorf("routes[%d].middleware.compression.level: 必须在 -1..9 之间", i)
 			}
 		}
-		if m := route.Mirror; m != nil && m.Ratio > 0 {
-			if strings.TrimSpace(m.Service) == "" {
+		if cache := route.Middleware.Cache; cache != nil && cache.Enabled {
+			if route.Type == "websocket" || route.Type == "sse" {
+				return fmt.Errorf("routes[%d].middleware.cache: 不支持在 websocket/sse 路由上启用响应缓存", i)
+			}
+			if cache.TTL < 0 || cache.MaxEntries < 0 || cache.MaxBodySize < 0 {
+				return fmt.Errorf("routes[%d].middleware.cache: ttl/max_entries/max_body_size 不能为负", i)
+			}
+			for _, vh := range cache.VaryHeaders {
+				if !httpguts.ValidHeaderFieldName(strings.TrimSpace(vh)) {
+					return fmt.Errorf("routes[%d].middleware.cache.vary_headers: 无效的请求头名 %q", i, vh)
+				}
+			}
+		}
+		if rw := route.Middleware.Rewrite; rw != nil {
+			if rw.PathRegex != "" {
+				if _, err := regexp.Compile(rw.PathRegex); err != nil {
+					return fmt.Errorf("routes[%d].middleware.rewrite.path_regex: 正则表达式无效: %w", i, err)
+				}
+			}
+			if err := validateHeaderMaps(fmt.Sprintf("routes[%d].middleware.rewrite", i), rw); err != nil {
+				return err
+			}
+		}
+		if m := route.Mirror; m != nil {
+			if m.Ratio < 0 || m.Ratio > 1 {
+				return fmt.Errorf("routes[%d].mirror.ratio: 采样比例必须在 [0, 1] 之间", i)
+			}
+			if m.Timeout < 0 || m.MaxConcurrent < 0 || m.MaxBodySize < 0 {
+				return fmt.Errorf("routes[%d].mirror: timeout/max_concurrent/max_body_size 不能为负", i)
+			}
+			if m.Ratio > 0 && strings.TrimSpace(m.Service) == "" {
 				return fmt.Errorf("routes[%d].mirror.service: 启用流量镜像时目标服务不能为空", i)
 			}
-			if m.Ratio > 1 {
-				return fmt.Errorf("routes[%d].mirror.ratio: 采样比例必须在 (0, 1] 之间", i)
+		}
+		if route.Retry.Count < 0 {
+			return fmt.Errorf("routes[%d].retry.count: 不能为负", i)
+		}
+		for _, cond := range route.Retry.Conditions {
+			switch cond {
+			case "5xx", "timeout", "connect_error":
+			default:
+				return fmt.Errorf("routes[%d].retry.conditions: 不支持的重试条件 %q", i, cond)
+			}
+		}
+		if cb := route.CircuitBreaker; cb != nil {
+			if cb.Threshold < 0 || cb.Timeout < 0 {
+				return fmt.Errorf("routes[%d].circuit_breaker: threshold/timeout 不能为负", i)
 			}
 		}
 		if route.SlowStart < 0 {
@@ -140,9 +242,33 @@ func (cfg *Config) validateRoutePolicies() error {
 			}
 		}
 		if route.Middleware.RequestSign != nil && route.Middleware.RequestSign.Enabled {
-			if cfg.RequestSign.Enabled && strings.TrimSpace(cfg.RequestSign.Secret) == "" {
-				return fmt.Errorf("routes[%d].middleware.request_sign: 全局 request_sign.secret 不能为空", i)
+			if strings.TrimSpace(cfg.RequestSign.Secret) == "" {
+				return fmt.Errorf("routes[%d].middleware.request_sign: 启用路由请求签名时全局 request_sign.secret 不能为空", i)
 			}
+		}
+	}
+	return nil
+}
+
+func validateHeaderMaps(field string, rw *RouteRewriteConfig) error {
+	for k, v := range rw.AddHeaders {
+		if !httpguts.ValidHeaderFieldName(k) || !httpguts.ValidHeaderFieldValue(v) {
+			return fmt.Errorf("%s.add_headers: 无效的请求头 %q", field, k)
+		}
+	}
+	for _, k := range rw.RemoveHeaders {
+		if !httpguts.ValidHeaderFieldName(k) {
+			return fmt.Errorf("%s.remove_headers: 无效的请求头 %q", field, k)
+		}
+	}
+	for k, v := range rw.AddResponseHeaders {
+		if !httpguts.ValidHeaderFieldName(k) || !httpguts.ValidHeaderFieldValue(v) {
+			return fmt.Errorf("%s.add_response_headers: 无效的响应头 %q", field, k)
+		}
+	}
+	for _, k := range rw.RemoveResponseHeaders {
+		if !httpguts.ValidHeaderFieldName(k) {
+			return fmt.Errorf("%s.remove_response_headers: 无效的响应头 %q", field, k)
 		}
 	}
 	return nil

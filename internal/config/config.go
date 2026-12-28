@@ -311,15 +311,26 @@ func (c *RouteAuthConfig) defaultMode() string {
 	return "required"
 }
 
-// matchPath 匹配子路径，支持精确匹配和通配符
+// matchPath 匹配子路径，支持精确匹配和通配符，并对尾斜杠做规范化防止 /admin/ 绕过 /admin 规则
 func matchPath(pattern, subPath string) bool {
+	normSub := trimTrailingSlash(subPath)
 	// 通配符匹配: /public/* 匹配 /public/ 下的所有子路径
 	if strings.HasSuffix(pattern, "/*") {
-		prefix := strings.TrimSuffix(pattern, "/*")
-		return subPath == prefix || strings.HasPrefix(subPath, prefix+"/")
+		prefix := trimTrailingSlash(strings.TrimSuffix(pattern, "/*"))
+		return normSub == prefix || strings.HasPrefix(normSub, prefix+"/")
 	}
-	// 精确匹配
-	return subPath == pattern
+	// 精确匹配（忽略尾斜杠差异）
+	return normSub == trimTrailingSlash(pattern)
+}
+
+func trimTrailingSlash(p string) string {
+	if len(p) > 1 {
+		p = strings.TrimRight(p, "/")
+		if p == "" {
+			return "/"
+		}
+	}
+	return p
 }
 
 // normalizeMode 规范化鉴权模式，无效值默认为 required

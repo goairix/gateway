@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"container/list"
 	"net/http"
+	"net/textproto"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,9 +14,10 @@ import (
 )
 
 const (
-	defaultCacheTTL         = 30 * time.Second
-	defaultCacheMaxEntries  = 1024
-	defaultCacheMaxBodySize = 1 << 20 // 1 MiB
+	defaultCacheTTL           = 30 * time.Second
+	defaultCacheMaxEntries    = 1000
+	defaultCacheMaxBodySize   = 256 * 1024       // 256 KiB（与配置文档对齐）
+	defaultCacheMaxTotalBytes = 64 * 1024 * 1024 // 单路由缓存总字节上限 64 MiB
 )
 
 type cachedResponse struct {
@@ -33,16 +35,21 @@ type cacheFlight struct {
 }
 
 type responseLRUCache struct {
-	mu          sync.Mutex
-	maxEntries  int
-	maxBodySize int64
-	defaultTTL  time.Duration
-	entries     map[string]*list.Element
-	order       *list.List // front = most recently used
-	flights     map[string]*cacheFlight
+	mu            sync.Mutex
+	maxEntries    int
+	maxBodySize   int64
+	maxTotalBytes int64
+	totalBytes    int64
+	defaultTTL    time.Duration
+	varyHeaders   []string
+	varySet       map[string]struct{}
+	bypassHeaders []string
+	entries       map[string]*list.Element
+	order         *list.List // front = most recently used
+	flights       map[string]*cacheFlight
 }
 
-func newResponseLRUCache(cfg config.RouteCacheConfig) *responseLRUCache {
+func newResponseLRUCache(cfg config.RouteCacheConfig, bypassHeaders []string) *responseLRUCache {
 	ttl := cfg.TTL
 	if ttl <= 0 {
 		ttl = defaultCacheTTL
@@ -55,14 +62,49 @@ func newResponseLRUCache(cfg config.RouteCacheConfig) *responseLRUCache {
 	if maxBody <= 0 {
 		maxBody = defaultCacheMaxBodySize
 	}
-	return &responseLRUCache{
-		maxEntries:  maxEntries,
-		maxBodySize: maxBody,
-		defaultTTL:  ttl,
-		entries:     make(map[string]*list.Element, min(maxEntries, 64)),
-		order:       list.New(),
-		flights:     make(map[string]*cacheFlight),
+	varyHeaders := make([]string, 0, len(cfg.VaryHeaders))
+	varySet := make(map[string]struct{}, len(cfg.VaryHeaders))
+	for _, h := range cfg.VaryHeaders {
+		canon := textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(h))
+		if canon != "" {
+			if _, dup := varySet[canon]; !dup {
+				varySet[canon] = struct{}{}
+				varyHeaders = append(varyHeaders, canon)
+			}
+		}
 	}
+	bypass := make([]string, 0, len(bypassHeaders))
+	for _, h := range bypassHeaders {
+		if canon := textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(h)); canon != "" {
+			bypass = append(bypass, canon)
+		}
+	}
+	return &responseLRUCache{
+		maxEntries:    maxEntries,
+		maxBodySize:   maxBody,
+		maxTotalBytes: defaultCacheMaxTotalBytes,
+		defaultTTL:    ttl,
+		varyHeaders:   varyHeaders,
+		varySet:       varySet,
+		bypassHeaders: bypass,
+		entries:       make(map[string]*list.Element, min(maxEntries, 64)),
+		order:         list.New(),
+		flights:       make(map[string]*cacheFlight),
+	}
+}
+
+func (c *responseLRUCache) cacheKey(r *http.Request) string {
+	var b strings.Builder
+	b.WriteString(strings.ToLower(r.Host))
+	b.WriteByte(0)
+	b.WriteString(r.URL.RequestURI())
+	for _, h := range c.varyHeaders {
+		b.WriteByte(0)
+		b.WriteString(h)
+		b.WriteByte('=')
+		b.WriteString(strings.Join(r.Header.Values(h), ","))
+	}
+	return b.String()
 }
 
 func (c *responseLRUCache) get(key string, now time.Time) (*cachedResponse, bool) {
@@ -74,8 +116,7 @@ func (c *responseLRUCache) get(key string, now time.Time) (*cachedResponse, bool
 	}
 	item := elem.Value.(*cachedResponse)
 	if now.After(item.expiresAt) {
-		c.order.Remove(elem)
-		delete(c.entries, key)
+		c.removeElemLocked(elem)
 		return nil, false
 	}
 	c.order.MoveToFront(elem)
@@ -86,39 +127,53 @@ func (c *responseLRUCache) put(item *cachedResponse) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if elem, ok := c.entries[item.key]; ok {
+		old := elem.Value.(*cachedResponse)
+		c.totalBytes -= int64(len(old.body))
 		elem.Value = item
+		c.totalBytes += int64(len(item.body))
 		c.order.MoveToFront(elem)
+		c.evictLocked()
 		return
 	}
-	for c.order.Len() >= c.maxEntries {
+	elem := c.order.PushFront(item)
+	c.entries[item.key] = elem
+	c.totalBytes += int64(len(item.body))
+	c.evictLocked()
+}
+
+func (c *responseLRUCache) evictLocked() {
+	for c.order.Len() > c.maxEntries || (c.totalBytes > c.maxTotalBytes && c.order.Len() > 1) {
 		back := c.order.Back()
 		if back == nil {
 			break
 		}
-		evicted := back.Value.(*cachedResponse)
-		delete(c.entries, evicted.key)
-		c.order.Remove(back)
+		c.removeElemLocked(back)
 	}
-	elem := c.order.PushFront(item)
-	c.entries[item.key] = elem
+}
+
+func (c *responseLRUCache) removeElemLocked(elem *list.Element) {
+	item := elem.Value.(*cachedResponse)
+	c.totalBytes -= int64(len(item.body))
+	delete(c.entries, item.key)
+	c.order.Remove(elem)
 }
 
 // NewResponseCache 创建路由级热点 GET 响应缓存中间件（有界 LRU + singleflight 防击穿）。
-// 自动绕过带 Authorization / Cookie / no-cache 的请求，以及带 Set-Cookie / private / no-store 的响应。
-func NewResponseCache(cfg config.RouteCacheConfig) Middleware {
+// 使用隔离的响应头快照防止外层 Gzip/CORS 污染缓存；自动绕过鉴权、Cookie、Upgrade、SSE 及不可缓存响应。
+func NewResponseCache(cfg config.RouteCacheConfig, bypassHeaders ...string) Middleware {
 	if !cfg.Enabled {
 		return func(next http.Handler) http.Handler { return next }
 	}
-	cache := newResponseLRUCache(cfg)
+	cache := newResponseLRUCache(cfg, bypassHeaders)
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !isCacheableRequest(r) {
+			if !cache.isCacheableRequest(r) {
 				next.ServeHTTP(w, r)
 				return
 			}
 
-			key := r.Host + "\x00" + r.URL.RequestURI()
+			key := cache.cacheKey(r)
 			now := time.Now()
 			if item, ok := cache.get(key, now); ok {
 				writeCachedResponse(w, item, now)
@@ -135,7 +190,6 @@ func NewResponseCache(cfg config.RouteCacheConfig) Middleware {
 						writeCachedResponse(w, flight.entry, time.Now())
 						return
 					}
-					// 领航请求结果不可缓存（如非 200 或超限），当前请求独立回源。
 					next.ServeHTTP(w, r)
 					return
 				case <-r.Context().Done():
@@ -146,23 +200,46 @@ func NewResponseCache(cfg config.RouteCacheConfig) Middleware {
 			cache.flights[key] = flight
 			cache.mu.Unlock()
 
-			rec := newCacheRecorder(w, cache.maxBodySize)
+			var flightOnce sync.Once
+			releaseFlight := func(entry *cachedResponse) {
+				flightOnce.Do(func() {
+					cache.mu.Lock()
+					if cache.flights[key] == flight {
+						delete(cache.flights, key)
+					}
+					flight.entry = entry
+					close(flight.done)
+					cache.mu.Unlock()
+				})
+			}
+
 			var stored *cachedResponse
 			defer func() {
-				cache.mu.Lock()
-				delete(cache.flights, key)
-				flight.entry = stored
-				close(flight.done)
-				cache.mu.Unlock()
+				releaseFlight(stored)
 			}()
 
-			next.ServeHTTP(rec, r)
+			// 回源时剥离 Accept-Encoding，确保缓存始终存储未压缩副本，由外层 Compression 按客户端能力压缩。
+			upstreamReq := r
+			if r.Header.Get("Accept-Encoding") != "" {
+				cloned := r.Clone(r.Context())
+				cloned.Header.Del("Accept-Encoding")
+				upstreamReq = cloned
+			}
+
+			rec := newCacheRecorder(w, cache.maxBodySize, func(statusCode int, h http.Header) bool {
+				return cache.isCacheableResponse(statusCode, h)
+			}, func() {
+				// 一旦确认不可缓存（如非 200、SSE 或响应体超过 maxBodySize），立即唤醒等待中的并发请求，避免阻塞流式响应。
+				releaseFlight(nil)
+			})
+
+			next.ServeHTTP(rec, upstreamReq)
 			rec.finish()
 
-			if !rec.overflow && isCacheableResponse(rec.statusCode, rec.Header()) {
-				ttl := effectiveCacheTTL(cache.defaultTTL, rec.Header().Get("Cache-Control"))
+			if !rec.overflow && rec.cacheable && rec.upstreamHeaders != nil {
+				ttl := effectiveCacheTTL(cache.defaultTTL, rec.upstreamHeaders.Get("Cache-Control"))
 				if ttl > 0 {
-					clonedHeaders := rec.Header().Clone()
+					clonedHeaders := rec.upstreamHeaders.Clone()
 					clonedHeaders.Del("X-Gateway-Cache")
 					clonedHeaders.Del("Age")
 					nowStored := time.Now()
@@ -182,12 +259,20 @@ func NewResponseCache(cfg config.RouteCacheConfig) Middleware {
 	}
 }
 
-func isCacheableRequest(r *http.Request) bool {
+func (c *responseLRUCache) isCacheableRequest(r *http.Request) bool {
 	if r.Method != http.MethodGet {
 		return false
 	}
-	if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+	if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" || r.Header.Get("Upgrade") != "" {
 		return false
+	}
+	if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream") {
+		return false
+	}
+	for _, h := range c.bypassHeaders {
+		if r.Header.Get(h) != "" {
+			return false
+		}
 	}
 	if cc := strings.ToLower(r.Header.Get("Cache-Control")); strings.Contains(cc, "no-store") || strings.Contains(cc, "no-cache") {
 		return false
@@ -195,19 +280,33 @@ func isCacheableRequest(r *http.Request) bool {
 	return true
 }
 
-func isCacheableResponse(statusCode int, h http.Header) bool {
+func (c *responseLRUCache) isCacheableResponse(statusCode int, h http.Header) bool {
 	if statusCode != http.StatusOK {
 		return false
 	}
-	if h.Get("Set-Cookie") != "" {
+	if h.Get("Set-Cookie") != "" || h.Get("Content-Encoding") != "" {
 		return false
 	}
 	if strings.HasPrefix(strings.ToLower(h.Get("Content-Type")), "text/event-stream") {
 		return false
 	}
 	cc := strings.ToLower(h.Get("Cache-Control"))
-	if strings.Contains(cc, "no-store") || strings.Contains(cc, "private") {
+	if strings.Contains(cc, "no-store") || strings.Contains(cc, "no-cache") || strings.Contains(cc, "private") {
 		return false
+	}
+	for _, v := range h.Values("Vary") {
+		for _, field := range strings.Split(v, ",") {
+			name := textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(field))
+			if name == "" || name == "Accept-Encoding" {
+				continue
+			}
+			if name == "*" {
+				return false
+			}
+			if _, ok := c.varySet[name]; !ok {
+				return false
+			}
+		}
 	}
 	return true
 }
@@ -250,46 +349,84 @@ func writeCachedResponse(w http.ResponseWriter, item *cachedResponse, now time.T
 	_, _ = w.Write(item.body)
 }
 
+// cacheRecorder 使用独立的 http.Header 接收上游响应头，在写出前快照保存，
+// 避免外层 Gzip（Content-Encoding）或 CORS（Access-Control-Allow-Origin）修改污染缓存条目。
 type cacheRecorder struct {
-	http.ResponseWriter
-	maxBody     int64
-	statusCode  int
-	wroteHeader bool
-	overflow    bool
-	buf         bytes.Buffer
+	w               http.ResponseWriter
+	header          http.Header
+	upstreamHeaders http.Header
+	maxBody         int64
+	statusCode      int
+	wroteHeader     bool
+	cacheable       bool
+	overflow        bool
+	checkCacheable  func(int, http.Header) bool
+	onUncacheable   func()
+	buf             bytes.Buffer
 }
 
-func newCacheRecorder(w http.ResponseWriter, maxBody int64) *cacheRecorder {
+func newCacheRecorder(w http.ResponseWriter, maxBody int64, check func(int, http.Header) bool, onUncacheable func()) *cacheRecorder {
 	return &cacheRecorder{
-		ResponseWriter: w,
+		w:              w,
+		header:         make(http.Header),
 		maxBody:        maxBody,
 		statusCode:     http.StatusOK,
+		checkCacheable: check,
+		onUncacheable:  onUncacheable,
 	}
 }
 
+func (r *cacheRecorder) Header() http.Header {
+	return r.header
+}
+
 func (r *cacheRecorder) WriteHeader(code int) {
+	if code >= 100 && code < 200 {
+		copyHeaderInto(r.w.Header(), r.header)
+		r.w.WriteHeader(code)
+		return
+	}
 	if r.wroteHeader {
 		return
 	}
 	r.statusCode = code
 	r.wroteHeader = true
-	r.Header().Set("X-Gateway-Cache", "MISS")
-	r.ResponseWriter.WriteHeader(code)
+	r.cacheable = r.checkCacheable(code, r.header)
+	if r.cacheable {
+		r.upstreamHeaders = r.header.Clone()
+	} else if r.onUncacheable != nil {
+		r.onUncacheable()
+	}
+	dst := r.w.Header()
+	copyHeaderInto(dst, r.header)
+	dst.Set("X-Gateway-Cache", "MISS")
+	r.w.WriteHeader(code)
+}
+
+func copyHeaderInto(dst, src http.Header) {
+	for k, vals := range src {
+		cp := make([]string, len(vals))
+		copy(cp, vals)
+		dst[k] = cp
+	}
 }
 
 func (r *cacheRecorder) Write(p []byte) (int, error) {
 	if !r.wroteHeader {
 		r.WriteHeader(http.StatusOK)
 	}
-	if !r.overflow {
+	if r.cacheable && !r.overflow {
 		if int64(r.buf.Len()+len(p)) <= r.maxBody {
 			r.buf.Write(p)
 		} else {
 			r.overflow = true
 			r.buf.Reset()
+			if r.onUncacheable != nil {
+				r.onUncacheable()
+			}
 		}
 	}
-	return r.ResponseWriter.Write(p)
+	return r.w.Write(p)
 }
 
 func (r *cacheRecorder) finish() {
@@ -299,11 +436,11 @@ func (r *cacheRecorder) finish() {
 }
 
 func (r *cacheRecorder) Flush() {
-	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+	if f, ok := r.w.(http.Flusher); ok {
 		f.Flush()
 	}
 }
 
 func (r *cacheRecorder) Unwrap() http.ResponseWriter {
-	return r.ResponseWriter
+	return r.w
 }

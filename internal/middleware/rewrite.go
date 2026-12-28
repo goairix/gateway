@@ -6,13 +6,15 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"path"
 	"regexp"
+	"strings"
 
 	"github.com/goairix/gateway/internal/config"
 )
 
 // NewRewrite 创建请求与响应重写中间件。
-// 支持请求头增删、路径正则替换（path_regex / path_replacement）以及响应头增删。
+// 支持请求头增删、路径正则替换（path_regex / path_replacement，防路径穿越）以及响应头增删。
 func NewRewrite(cfg config.RouteRewriteConfig) Middleware {
 	var pathRe *regexp.Regexp
 	if cfg.PathRegex != "" {
@@ -38,10 +40,8 @@ func NewRewrite(cfg config.RouteRewriteConfig) Middleware {
 			if pathRe != nil {
 				rewritten := pathRe.ReplaceAllString(r.URL.Path, cfg.PathReplacement)
 				if rewritten != r.URL.Path {
-					if rewritten == "" || rewritten[0] != '/' {
-						rewritten = "/" + rewritten
-					}
-					r.URL.Path = rewritten
+					cleaned := sanitizeRewrittenPath(rewritten)
+					r.URL.Path = cleaned
 					r.URL.RawPath = ""
 				}
 			}
@@ -57,10 +57,25 @@ func NewRewrite(cfg config.RouteRewriteConfig) Middleware {
 				removeHeaders:  cfg.RemoveResponseHeaders,
 			}
 			next.ServeHTTP(rw, r)
-			// 若上游未显式写入任何字节或状态码，兜底应用响应头修改
 			rw.applyHeaders()
 		})
 	}
+}
+
+// sanitizeRewrittenPath 规范化正则替换后的路径，消除 ".." 段穿越与双斜杠，同时尽量保留尾斜杠语义。
+func sanitizeRewrittenPath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	if p[0] != '/' {
+		p = "/" + p
+	}
+	hasTrailingSlash := len(p) > 1 && strings.HasSuffix(p, "/")
+	cleaned := path.Clean(p)
+	if hasTrailingSlash && cleaned != "/" && !strings.HasSuffix(cleaned, "/") {
+		cleaned += "/"
+	}
+	return cleaned
 }
 
 type responseHeaderWriter struct {
@@ -85,6 +100,11 @@ func (rw *responseHeaderWriter) applyHeaders() {
 }
 
 func (rw *responseHeaderWriter) WriteHeader(code int) {
+	// 1xx 信息响应直接透传，不提前锁定最终响应的 RemoveResponseHeaders / AddResponseHeaders。
+	if code >= 100 && code < 200 {
+		rw.ResponseWriter.WriteHeader(code)
+		return
+	}
 	rw.applyHeaders()
 	rw.ResponseWriter.WriteHeader(code)
 }

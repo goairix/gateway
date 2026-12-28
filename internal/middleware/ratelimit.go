@@ -201,10 +201,18 @@ func (rl *rateLimiter) getLimiter(key string, now time.Time) (limiter, bool) {
 
 func (rl *rateLimiter) extractKey(r *http.Request) string {
 	switch rl.keyBy {
-	case "header", "claim":
+	case "claim":
+		// 仅信任 Auth 中间件验签后写入请求上下文的 Claim，严防客户端伪造请求头绕过限流。
+		if rl.keyName != "" {
+			if val, ok := VerifiedClaim(r.Context(), rl.keyName); ok {
+				return "claim:" + val
+			}
+		}
+		return "ip:" + rl.ipExtractor.Extract(r)
+	case "header":
 		if rl.keyName != "" {
 			if val := strings.TrimSpace(r.Header.Get(rl.keyName)); val != "" {
-				return rl.keyBy + ":" + val
+				return "header:" + val
 			}
 		}
 		return "ip:" + rl.ipExtractor.Extract(r)

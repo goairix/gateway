@@ -23,10 +23,12 @@ import (
 )
 
 const (
-	defaultJWKSCacheTTL        = 5 * time.Minute
-	defaultJWKSMinRefreshGap   = 10 * time.Second
-	maxJWKSResponseBytes       = 1 << 20 // 1 MiB
-	jwksFetchTimeout           = 5 * time.Second
+	defaultJWKSCacheTTL      = 5 * time.Minute
+	defaultJWKSMinRefreshGap = 10 * time.Second
+	defaultJWKSMaxStaleAge   = 1 * time.Hour
+	maxJWKSResponseBytes     = 1 << 20 // 1 MiB
+	jwksFetchTimeout         = 5 * time.Second
+	minRSAPublicKeyBits      = 2048
 )
 
 type jwkDocument struct {
@@ -58,36 +60,45 @@ type jwksInFlight struct {
 	err  error
 }
 
-// jwksKeyStore 管理远程 JWKS 公钥缓存，支持 TTL 自动过期、未知 kid 限频刷新与并发请求合并。
+// jwksKeyStore 管理远程 JWKS 公钥缓存，支持 TTL 自动过期、未知 kid 限频刷新、失败退避与并发单飞合并。
 type jwksKeyStore struct {
-	url            string
-	ttl            time.Duration
-	minRefreshGap  time.Duration
-	client         *http.Client
+	url           string
+	ttl           time.Duration
+	minRefreshGap time.Duration
+	maxStaleAge   time.Duration
+	client        *http.Client
 
-	mu           sync.RWMutex
-	keys         []cachedJWK
-	byKid        map[string]cachedJWK
-	expiresAt    time.Time
-	lastRefresh  time.Time
-	inFlight     *jwksInFlight
+	mu          sync.RWMutex
+	keys        []cachedJWK
+	byKid       map[string][]cachedJWK
+	expiresAt   time.Time
+	lastRefresh time.Time
+	lastAttempt time.Time
+	inFlight    *jwksInFlight
 }
 
 func newJWKSKeyStore(jwksURL string, ttl time.Duration) *jwksKeyStore {
 	if ttl <= 0 {
 		ttl = defaultJWKSCacheTTL
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConnsPerHost = 16
+	var transport http.RoundTripper = http.DefaultTransport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := base.Clone()
+		cloned.MaxIdleConnsPerHost = 16
+		transport = cloned
+	}
 	return &jwksKeyStore{
 		url:           jwksURL,
 		ttl:           ttl,
 		minRefreshGap: defaultJWKSMinRefreshGap,
+		maxStaleAge:   defaultJWKSMaxStaleAge,
 		client: &http.Client{
 			Timeout:   jwksFetchTimeout,
 			Transport: transport,
+			// 禁止跟随 3xx 重定向，防止 HTTPS->HTTP 降级或 SSRF 跳转内网。
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		byKid: make(map[string]cachedJWK),
+		byKid: make(map[string][]cachedJWK),
 	}
 }
 
@@ -99,8 +110,8 @@ func (s *jwksKeyStore) Lookup(ctx context.Context, kid, alg string) (crypto.Publ
 
 	// 缓存过期或遇到未知 kid（可能密钥轮换），触发限频单飞刷新。
 	if err := s.refresh(ctx, kid != ""); err != nil {
-		// 若远端临时不可用但缓存中仍有可用密钥（未完全清空），仍可尝试匹配（graceful degradation）
-		if key, ok := s.lookupStale(kid, alg); ok {
+		// 若远端临时不可用且旧缓存仍在最大宽限期内，允许有限降级；超过 maxStaleAge 则拒绝旧密钥。
+		if key, ok := s.lookupStale(kid, alg, time.Now()); ok {
 			return key, nil
 		}
 		return nil, err
@@ -121,10 +132,13 @@ func (s *jwksKeyStore) lookupCached(kid, alg string, now time.Time) (crypto.Publ
 	return s.matchLocked(kid, alg)
 }
 
-func (s *jwksKeyStore) lookupStale(kid, alg string) (crypto.PublicKey, bool) {
+func (s *jwksKeyStore) lookupStale(kid, alg string, now time.Time) (crypto.PublicKey, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if len(s.keys) == 0 {
+	if len(s.keys) == 0 || s.lastRefresh.IsZero() {
+		return nil, false
+	}
+	if s.maxStaleAge > 0 && now.Sub(s.lastRefresh) > s.maxStaleAge {
 		return nil, false
 	}
 	return s.matchLocked(kid, alg)
@@ -132,12 +146,17 @@ func (s *jwksKeyStore) lookupStale(kid, alg string) (crypto.PublicKey, bool) {
 
 func (s *jwksKeyStore) matchLocked(kid, alg string) (crypto.PublicKey, bool) {
 	if kid != "" {
-		if entry, ok := s.byKid[kid]; ok {
+		entries := s.byKid[kid]
+		var matched crypto.PublicKey
+		for _, entry := range entries {
 			if (entry.alg == "" || entry.alg == alg) && keyMatchesAlgorithm(entry.key, alg) {
-				return entry.key, true
+				if matched != nil {
+					return nil, false
+				}
+				matched = entry.key
 			}
 		}
-		return nil, false
+		return matched, matched != nil
 	}
 	// Token 未携带 kid 时，仅当 JWKS 中只有一个与算法兼容的密钥时允许匹配，避免歧义。
 	var matched crypto.PublicKey
@@ -155,12 +174,20 @@ func (s *jwksKeyStore) matchLocked(kid, alg string) (crypto.PublicKey, bool) {
 func (s *jwksKeyStore) refresh(ctx context.Context, forceOnMiss bool) error {
 	s.mu.Lock()
 	now := time.Now()
-	// 若缓存仍有效且距上次刷新未超过限频间隔，直接返回防止未知 kid 洪泛。
-	if !s.expiresAt.IsZero() && now.Before(s.expiresAt) {
-		if !forceOnMiss || now.Sub(s.lastRefresh) < s.minRefreshGap {
+	// 无论上次刷新成功还是失败，距上次尝试未超过冷却间隔时不再重复冲击远端 JWKS。
+	if !s.lastAttempt.IsZero() && now.Sub(s.lastAttempt) < s.minRefreshGap {
+		if !s.expiresAt.IsZero() && now.Before(s.expiresAt) {
 			s.mu.Unlock()
 			return nil
 		}
+		if s.inFlight == nil {
+			s.mu.Unlock()
+			return errors.New("JWKS 刷新冷却中")
+		}
+	}
+	if !s.expiresAt.IsZero() && now.Before(s.expiresAt) && !forceOnMiss {
+		s.mu.Unlock()
+		return nil
 	}
 	if s.inFlight != nil {
 		call := s.inFlight
@@ -176,23 +203,35 @@ func (s *jwksKeyStore) refresh(ctx context.Context, forceOnMiss bool) error {
 	s.inFlight = call
 	s.mu.Unlock()
 
-	keys, byKid, err := s.fetch(ctx)
-
-	s.mu.Lock()
-	if err == nil {
-		s.keys = keys
-		s.byKid = byKid
-		s.lastRefresh = time.Now()
-		s.expiresAt = s.lastRefresh.Add(s.ttl)
-	}
-	call.err = err
-	s.inFlight = nil
-	close(call.done)
-	s.mu.Unlock()
+	// 使用 context.WithoutCancel 隔离首个请求的取消信号，防止恶意建连即断导致全部等待请求失败。
+	var keys []cachedJWK
+	var byKid map[string][]cachedJWK
+	var err error
+	func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				err = fmt.Errorf("JWKS 拉取异常: %v", rec)
+			}
+			attemptAt := time.Now()
+			s.mu.Lock()
+			s.lastAttempt = attemptAt
+			if err == nil {
+				s.keys = keys
+				s.byKid = byKid
+				s.lastRefresh = attemptAt
+				s.expiresAt = attemptAt.Add(s.ttl)
+			}
+			call.err = err
+			s.inFlight = nil
+			close(call.done)
+			s.mu.Unlock()
+		}()
+		keys, byKid, err = s.fetch(context.WithoutCancel(ctx))
+	}()
 	return err
 }
 
-func (s *jwksKeyStore) fetch(ctx context.Context) ([]cachedJWK, map[string]cachedJWK, error) {
+func (s *jwksKeyStore) fetch(ctx context.Context) ([]cachedJWK, map[string][]cachedJWK, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, jwksFetchTimeout)
 	defer cancel()
 
@@ -221,7 +260,7 @@ func (s *jwksKeyStore) fetch(ctx context.Context) ([]cachedJWK, map[string]cache
 	}
 
 	keys := make([]cachedJWK, 0, len(doc.Keys))
-	byKid := make(map[string]cachedJWK, len(doc.Keys))
+	byKid := make(map[string][]cachedJWK, len(doc.Keys))
 	for _, raw := range doc.Keys {
 		if raw.Use != "" && raw.Use != "sig" {
 			continue
@@ -233,7 +272,7 @@ func (s *jwksKeyStore) fetch(ctx context.Context) ([]cachedJWK, map[string]cache
 		entry := cachedJWK{kid: raw.Kid, alg: raw.Alg, key: pub}
 		keys = append(keys, entry)
 		if raw.Kid != "" {
-			byKid[raw.Kid] = entry
+			byKid[raw.Kid] = append(byKid[raw.Kid], entry)
 		}
 	}
 	if len(keys) == 0 {
@@ -254,6 +293,9 @@ func parseJWKPublicKey(raw jwkEntry) (crypto.PublicKey, error) {
 			return nil, errors.New("invalid RSA exponent")
 		}
 		n := new(big.Int).SetBytes(nBytes)
+		if n.BitLen() < minRSAPublicKeyBits {
+			return nil, fmt.Errorf("RSA key too small: %d bits (min %d)", n.BitLen(), minRSAPublicKeyBits)
+		}
 		eBig := new(big.Int).SetBytes(eBytes)
 		if !eBig.IsInt64() || eBig.Int64() < 3 {
 			return nil, errors.New("invalid RSA exponent value")
@@ -341,8 +383,8 @@ func loadStaticPublicKey(pemInline, pemFile string) (crypto.PublicKey, error) {
 func keyMatchesAlgorithm(key crypto.PublicKey, alg string) bool {
 	switch alg {
 	case "RS256", "RS384", "RS512":
-		_, ok := key.(*rsa.PublicKey)
-		return ok
+		rsaKey, ok := key.(*rsa.PublicKey)
+		return ok && rsaKey.N != nil && rsaKey.N.BitLen() >= minRSAPublicKeyBits
 	case "ES256":
 		ec, ok := key.(*ecdsa.PublicKey)
 		return ok && ec.Curve == elliptic.P256()

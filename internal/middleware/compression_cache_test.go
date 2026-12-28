@@ -132,3 +132,91 @@ func TestResponseCacheLRUAndSingleflight(t *testing.T) {
 		t.Fatalf("private response should not be cached: hits=%d, want 4", upstreamHits.Load())
 	}
 }
+
+func TestCompressionAndCacheDoNotCorruptCachedResponse(t *testing.T) {
+	payload := `{"data":"` + strings.Repeat("compressible-payload-", 80) + `"}`
+	var hits atomic.Int32
+
+	chain := Chain(
+		NewCORS(config.CORSConfig{AllowedOrigins: []string{"https://app-a.test"}}),
+		NewCompression(config.RouteCompressionConfig{Enabled: true, MinLength: 256}),
+		NewResponseCache(config.RouteCacheConfig{
+			Enabled:     true,
+			TTL:         10 * time.Second,
+			VaryHeaders: []string{"Accept-Language"},
+		}),
+	)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", `"v1"`)
+		_, _ = w.Write([]byte(payload))
+	}))
+
+	// 1. MISS with Accept-Encoding: gzip + Origin: app-a.test
+	req1 := httptest.NewRequest(http.MethodGet, "http://api.local/items", nil)
+	req1.Header.Set("Accept-Encoding", "gzip")
+	req1.Header.Set("Origin", "https://app-a.test")
+	req1.Header.Set("Accept-Language", "zh-CN")
+	rec1 := httptest.NewRecorder()
+	chain.ServeHTTP(rec1, req1)
+	if rec1.Header().Get("Content-Encoding") != "gzip" || rec1.Header().Get("X-Gateway-Cache") != "MISS" {
+		t.Fatalf("req1 ce=%q cache=%q", rec1.Header().Get("Content-Encoding"), rec1.Header().Get("X-Gateway-Cache"))
+	}
+	if rec1.Header().Get("ETag") != `W/"v1"` {
+		t.Fatalf("strong ETag not weakened under gzip: %q", rec1.Header().Get("ETag"))
+	}
+	gz1, err := gzip.NewReader(rec1.Body)
+	if err != nil {
+		t.Fatalf("req1 gzip decode failed: %v", err)
+	}
+	b1, _ := io.ReadAll(gz1)
+	_ = gz1.Close()
+	if string(b1) != payload {
+		t.Fatalf("req1 decoded mismatch")
+	}
+
+	// 2. HIT with Accept-Encoding: gzip from disallowed Origin -> must STILL decompress cleanly and NOT leak app-a.test CORS header!
+	req2 := httptest.NewRequest(http.MethodGet, "http://api.local/items", nil)
+	req2.Header.Set("Accept-Encoding", "gzip")
+	req2.Header.Set("Origin", "https://evil.test")
+	req2.Header.Set("Accept-Language", "zh-CN")
+	rec2 := httptest.NewRecorder()
+	chain.ServeHTTP(rec2, req2)
+	if rec2.Header().Get("X-Gateway-Cache") != "HIT" || rec2.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("req2 cache=%q ce=%q", rec2.Header().Get("X-Gateway-Cache"), rec2.Header().Get("Content-Encoding"))
+	}
+	if rec2.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("CORS header leaked from cache to disallowed origin: %q", rec2.Header().Get("Access-Control-Allow-Origin"))
+	}
+	gz2, err := gzip.NewReader(rec2.Body)
+	if err != nil {
+		t.Fatalf("req2 cached response corrupted gzip stream: %v", err)
+	}
+	b2, _ := io.ReadAll(gz2)
+	_ = gz2.Close()
+	if string(b2) != payload {
+		t.Fatalf("req2 decoded mismatch: %q", string(b2))
+	}
+
+	// 3. HIT WITHOUT Accept-Encoding: gzip -> must receive uncompressed plaintext without Content-Encoding: gzip!
+	req3 := httptest.NewRequest(http.MethodGet, "http://api.local/items", nil)
+	req3.Header.Set("Accept-Encoding", "gzip;q=0.0")
+	req3.Header.Set("Accept-Language", "zh-CN")
+	rec3 := httptest.NewRecorder()
+	chain.ServeHTTP(rec3, req3)
+	if rec3.Header().Get("X-Gateway-Cache") != "HIT" || rec3.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("req3 cache=%q ce=%q", rec3.Header().Get("X-Gateway-Cache"), rec3.Header().Get("Content-Encoding"))
+	}
+	if rec3.Body.String() != payload {
+		t.Fatalf("req3 body mismatch")
+	}
+
+	// 4. Different Vary header -> cache MISS
+	req4 := httptest.NewRequest(http.MethodGet, "http://api.local/items", nil)
+	req4.Header.Set("Accept-Language", "en-US")
+	rec4 := httptest.NewRecorder()
+	chain.ServeHTTP(rec4, req4)
+	if rec4.Header().Get("X-Gateway-Cache") != "MISS" || hits.Load() != 2 {
+		t.Fatalf("req4 expected MISS on different Vary header: cache=%q hits=%d", rec4.Header().Get("X-Gateway-Cache"), hits.Load())
+	}
+}

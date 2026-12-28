@@ -475,9 +475,9 @@ func buildPostRouteMiddleware(cfg *config.Config, route *config.RouteConfig, ipE
 		mws = append(mws, middleware.NewCompression(*route.Middleware.Compression))
 	}
 
-	// 热点 GET 响应缓存（仅限普通 HTTP 路由，避免干扰 WebSocket Hijack 或 SSE 长流）
+	// 热点 GET 响应缓存（仅限普通 HTTP 路由，自动绕过自定义鉴权头、请求签名头及条件灰度请求头，防跨用户泄露）
 	if route.Middleware.Cache != nil && route.Middleware.Cache.Enabled && route.Type != "websocket" && route.Type != "sse" {
-		mws = append(mws, middleware.NewResponseCache(*route.Middleware.Cache))
+		mws = append(mws, middleware.NewResponseCache(*route.Middleware.Cache, collectCacheBypassHeaders(cfg, route)...))
 	}
 
 	// 请求与响应重写
@@ -489,6 +489,54 @@ func buildPostRouteMiddleware(cfg *config.Config, route *config.RouteConfig, ipE
 		return nil
 	}
 	return middleware.Chain(mws...)
+}
+
+func collectCacheBypassHeaders(cfg *config.Config, route *config.RouteConfig) []string {
+	var headers []string
+	if route.Middleware.Auth != nil {
+		if scheme, ok := cfg.AuthSchemes[route.Middleware.Auth.Scheme]; ok {
+			switch scheme.Type {
+			case "jwt":
+				if scheme.JWT != nil {
+					if scheme.JWT.Header != "" {
+						headers = append(headers, scheme.JWT.Header)
+					}
+					for _, h := range scheme.JWT.ClaimsToHeaders {
+						if h != "" {
+							headers = append(headers, h)
+						}
+					}
+				}
+			case "api_key":
+				if scheme.APIKey != nil && scheme.APIKey.Header != "" {
+					headers = append(headers, scheme.APIKey.Header)
+				}
+			case "oauth2":
+				if scheme.OAuth2 != nil {
+					for _, h := range scheme.OAuth2.ClaimsToHeaders {
+						if h != "" {
+							headers = append(headers, h)
+						}
+					}
+				}
+			}
+		}
+	}
+	if route.Middleware.RequestSign != nil && route.Middleware.RequestSign.Enabled {
+		signHdr := cfg.RequestSign.SignHeader
+		if signHdr == "" {
+			signHdr = "X-Signature"
+		}
+		headers = append(headers, signHdr)
+	}
+	for _, c := range route.Canary {
+		if c.Match != nil {
+			for k := range c.Match.Headers {
+				headers = append(headers, k)
+			}
+		}
+	}
+	return headers
 }
 
 // buildHealthCheckers 根据配置构建健康检查器列表

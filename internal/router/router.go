@@ -84,13 +84,34 @@ func (r *Router) MatchScoped(req *http.Request, prefix string) (*config.RouteCon
 			path = "/"
 		}
 	}
+	var best *config.RouteConfig
+	bestPrefixLen := -1
+	bestScore := -1
 	for i := range r.routes {
 		route := &r.routes[i]
-		if matchPrefixSegment(path, route.Prefix) &&
-			matchHost(req.Host, route.Hosts) &&
-			matchMethod(req.Method, route.Methods) {
-			return route, true
+		// 路由已按前缀长度降序排列：一旦前缀比已命中的更短，可直接结束。
+		if best != nil && len(route.Prefix) < bestPrefixLen {
+			break
 		}
+		if !matchPrefixSegment(path, route.Prefix) {
+			continue
+		}
+		hostScore, ok := matchHostScore(req.Host, route.Hosts)
+		if !ok || !matchMethod(req.Method, route.Methods) {
+			continue
+		}
+		score := hostScore
+		if len(route.Methods) > 0 {
+			score += 1
+		}
+		if best == nil || score > bestScore {
+			best = route
+			bestPrefixLen = len(route.Prefix)
+			bestScore = score
+		}
+	}
+	if best != nil {
+		return best, true
 	}
 	return nil, false
 }
@@ -103,18 +124,24 @@ func normalizeHost(raw string) string {
 	if host, _, err := net.SplitHostPort(h); err == nil {
 		h = host
 	}
+	// 去除无端口 IPv6 字面量的方括号（如 "[::1]" -> "::1"）
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
 	h = strings.TrimSuffix(strings.ToLower(h), ".")
 	return h
 }
 
-func matchHost(reqHost string, patterns []string) bool {
+// matchHostScore 返回命中精确度：精确 Host = 4、通配符 Host = 2、未限定 Host = 0。
+func matchHostScore(reqHost string, patterns []string) (int, bool) {
 	if len(patterns) == 0 {
-		return true
+		return 0, true
 	}
 	host := normalizeHost(reqHost)
 	if host == "" {
-		return false
+		return 0, false
 	}
+	wildcardMatched := false
 	for _, raw := range patterns {
 		p := normalizeHost(raw)
 		if p == "" {
@@ -123,15 +150,21 @@ func matchHost(reqHost string, patterns []string) bool {
 		if strings.HasPrefix(p, "*.") {
 			suffix := p[1:] // ".example.com"
 			if len(host) > len(suffix) && strings.HasSuffix(host, suffix) {
-				return true
+				sub := host[:len(host)-len(suffix)]
+				if sub != "" && !strings.HasPrefix(sub, ".") && !strings.HasSuffix(sub, ".") && !strings.Contains(sub, "..") {
+					wildcardMatched = true
+				}
 			}
 			continue
 		}
 		if host == p {
-			return true
+			return 4, true
 		}
 	}
-	return false
+	if wildcardMatched {
+		return 2, true
+	}
+	return 0, false
 }
 
 func matchMethod(reqMethod string, methods []string) bool {

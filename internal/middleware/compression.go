@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -17,7 +18,8 @@ import (
 const defaultCompressionMinLength = 1024
 
 // NewCompression 创建路由级 Gzip 响应压缩中间件。
-// 自动跳过 SSE、WebSocket、已编码响应、小响应体（< min_length）及媒体二进制流。
+// 自动跳过 SSE、WebSocket、已编码响应、小响应体（< min_length）及媒体二进制流；
+// 正确处理 1xx 信息响应、强 ETag 弱化及 panic/ErrAbortHandler 中止防截断损坏。
 func NewCompression(cfg config.RouteCompressionConfig) Middleware {
 	if !cfg.Enabled {
 		return func(next http.Handler) http.Handler { return next }
@@ -52,9 +54,13 @@ func NewCompression(cfg config.RouteCompressionConfig) Middleware {
 				minLen:         minLen,
 				statusCode:     http.StatusOK,
 			}
-			defer gw.close()
+			completed := false
+			defer func() {
+				gw.finish(completed)
+			}()
 
 			next.ServeHTTP(gw, r)
+			completed = true
 		})
 	}
 }
@@ -65,12 +71,20 @@ func acceptsGzip(header string) bool {
 	}
 	for _, part := range strings.Split(header, ",") {
 		part = strings.TrimSpace(part)
-		name, params, _ := strings.Cut(part, ";")
+		name, params, hasParams := strings.Cut(part, ";")
 		if !strings.EqualFold(strings.TrimSpace(name), "gzip") {
 			continue
 		}
-		if params != "" && strings.Contains(strings.ReplaceAll(strings.ToLower(params), " ", ""), "q=0") && !strings.Contains(strings.ReplaceAll(strings.ToLower(params), " ", ""), "q=0.") {
-			return false
+		if hasParams {
+			for _, param := range strings.Split(params, ";") {
+				k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+				if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+					q, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+					if err != nil || q <= 0 {
+						return false
+					}
+				}
+			}
 		}
 		return true
 	}
@@ -120,17 +134,22 @@ func isCompressibleResponse(statusCode int, h http.Header) bool {
 
 type gzipResponseWriter struct {
 	http.ResponseWriter
-	pool          *sync.Pool
-	minLen        int
-	statusCode    int
-	wroteHeader   bool
-	decided       bool
-	compressing   bool
-	gz            *gzip.Writer
-	buf           bytes.Buffer
+	pool        *sync.Pool
+	minLen      int
+	statusCode  int
+	wroteHeader bool
+	decided     bool
+	compressing bool
+	gz          *gzip.Writer
+	buf         bytes.Buffer
 }
 
 func (g *gzipResponseWriter) WriteHeader(code int) {
+	// 1xx 信息响应直接透传，不锁定后续最终响应头决策。
+	if code >= 100 && code < 200 {
+		g.ResponseWriter.WriteHeader(code)
+		return
+	}
 	if g.wroteHeader {
 		return
 	}
@@ -158,6 +177,29 @@ func (g *gzipResponseWriter) Write(p []byte) (int, error) {
 		if g.buf.Len()+len(p) < g.minLen {
 			return g.buf.Write(p)
 		}
+		// 若上游未设置 Content-Type，对缓冲样本做 MIME 嗅探，避免误压缩图片/二进制流。
+		if g.Header().Get("Content-Type") == "" {
+			sample := g.buf.Bytes()
+			if len(sample) < 512 {
+				combined := make([]byte, 0, min(512, len(sample)+len(p)))
+				combined = append(combined, sample...)
+				combined = append(combined, p[:min(512-len(sample), len(p))]...)
+				sample = combined
+			}
+			g.Header().Set("Content-Type", http.DetectContentType(sample))
+			if !isCompressibleResponse(g.statusCode, g.Header()) {
+				g.decided = true
+				g.compressing = false
+				g.ResponseWriter.WriteHeader(g.statusCode)
+				if g.buf.Len() > 0 {
+					if _, err := g.ResponseWriter.Write(g.buf.Bytes()); err != nil {
+						return 0, err
+					}
+					g.buf.Reset()
+				}
+				return g.ResponseWriter.Write(p)
+			}
+		}
 		// 超过最小压缩阈值，开启 Gzip 流式压缩。
 		g.startGzip()
 		if g.buf.Len() > 0 {
@@ -179,6 +221,10 @@ func (g *gzipResponseWriter) startGzip() {
 	h := g.Header()
 	h.Del("Content-Length")
 	h.Del("Accept-Ranges")
+	// RFC 9110 §8.8.3.3：变更表示编码时必须将强 ETag 弱化，避免缓存校验冲突。
+	if etag := h.Get("ETag"); strings.HasPrefix(etag, `"`) {
+		h.Set("ETag", "W/"+etag)
+	}
 	h.Set("Content-Encoding", "gzip")
 	g.ResponseWriter.WriteHeader(g.statusCode)
 	gz := g.pool.Get().(*gzip.Writer)
@@ -186,15 +232,18 @@ func (g *gzipResponseWriter) startGzip() {
 	g.gz = gz
 }
 
-func (g *gzipResponseWriter) close() {
+func (g *gzipResponseWriter) finish(completed bool) {
 	if g.compressing && g.gz != nil {
-		_ = g.gz.Close()
+		// 仅在正常完成时写出 Gzip EOF 尾帧；若上游触发 ErrAbortHandler/panic，绝不写出完整尾帧掩盖截断。
+		if completed {
+			_ = g.gz.Close()
+		}
 		g.gz.Reset(io.Discard)
 		g.pool.Put(g.gz)
 		g.gz = nil
 		return
 	}
-	if !g.decided && (g.wroteHeader || g.buf.Len() > 0) {
+	if completed && !g.decided && (g.wroteHeader || g.buf.Len() > 0) {
 		g.decided = true
 		g.ResponseWriter.WriteHeader(g.statusCode)
 		if g.buf.Len() > 0 {

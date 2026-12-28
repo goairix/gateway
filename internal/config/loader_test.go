@@ -1,8 +1,13 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -59,6 +64,16 @@ func TestLoadUnavailableEtcdFallsBack(t *testing.T) {
 
 func TestLoadChecksOnlyActiveRoutePolicies(t *testing.T) {
 	t.Setenv("CONFIG_CENTER_TYPE", "static")
+	edPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edDER, err := x509.MarshalPKIXPublicKey(edPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edPEM := strings.ReplaceAll(strings.TrimSpace(string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: edDER}))), "\n", `\n`)
+
 	const jwt = "{type: jwt, jwt: {header: Authorization, secret: test-only, algorithms: [HS256]}}"
 	for _, tc := range []struct {
 		name, storage, scheme, middleware string
@@ -84,11 +99,14 @@ func TestLoadChecksOnlyActiveRoutePolicies(t *testing.T) {
 		{"bad OAuth endpoint", "local", "{type: oauth2, oauth2: {introspect_endpoint: relative}}", "{auth: {scheme: example}}", true},
 		{"valid OAuth endpoint", "local", "{type: oauth2, oauth2: {introspect_endpoint: 'https://issuer.test/introspect'}}", "{auth: {scheme: example}}", false},
 		{"RS256 with JWKS URL", "local", "{type: jwt, jwt: {algorithms: [RS256], jwks_url: 'https://issuer.test/.well-known/jwks.json'}}", "{auth: {scheme: example}}", false},
-		{"RS256 with inline PEM", "local", "{type: jwt, jwt: {algorithms: [RS256], public_key_pem: '-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----'}}", "{auth: {scheme: example}}", false},
+		{"EdDSA with valid inline PEM", "local", `{type: jwt, jwt: {algorithms: [EdDSA], public_key_pem: "` + edPEM + `"}}`, "{auth: {scheme: example}}", false},
+		{"RS256 with invalid inline PEM", "local", "{type: jwt, jwt: {algorithms: [RS256], public_key_pem: 'not-a-valid-pem'}}", "{auth: {scheme: example}}", true},
 		{"RS256 missing key source", "local", "{type: jwt, jwt: {algorithms: [RS256]}}", "{auth: {scheme: example}}", true},
 		{"RS256 bad JWKS URL", "local", "{type: jwt, jwt: {algorithms: [RS256], jwks_url: 'ftp://bad.test/jwks'}}", "{auth: {scheme: example}}", true},
 		{"mixed HS and RS without secret", "local", "{type: jwt, jwt: {algorithms: [HS256, RS256], jwks_url: 'https://issuer.test/jwks'}}", "{auth: {scheme: example}}", true},
 		{"valid header rate limit", "local", "{}", "{rate_limit: {enabled: true, qps: 10, key_by: header, key_name: X-Tenant-ID}}", false},
+		{"claim rate limit without auth", "local", "{}", "{rate_limit: {enabled: true, qps: 10, key_by: claim, key_name: sub}}", true},
+		{"claim rate limit with JWT auth", "local", jwt, "{auth: {scheme: example}, rate_limit: {enabled: true, qps: 10, key_by: claim, key_name: sub}}", false},
 		{"header rate limit missing key_name", "local", "{}", "{rate_limit: {enabled: true, qps: 10, key_by: header}}", true},
 		{"invalid rate limit key_by", "local", "{}", "{rate_limit: {enabled: true, qps: 10, key_by: cookie, key_name: sid}}", true},
 		{"valid concurrency bulkhead", "local", "{}", "{concurrency: {enabled: true, max_concurrent: 50}}", false},
