@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/goairix/gateway/internal/metrics"
@@ -51,6 +52,9 @@ type CircuitBreaker struct {
 	lastAccess  time.Time
 	probing     bool // 半开状态下是否已有探测请求在进行
 	onChange    func(CircuitState)
+
+	cfgThreshold atomic.Int64 // 无锁快路径检测配置是否变化，避免每请求重复锁 cb.mu
+	cfgTimeout   atomic.Int64
 }
 
 // NewCircuitBreaker 创建熔断器实例
@@ -61,15 +65,18 @@ func NewCircuitBreaker(threshold int, timeout time.Duration) *CircuitBreaker {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	return &CircuitBreaker{
+	cb := &CircuitBreaker{
 		state:      StateClosed,
 		threshold:  threshold,
 		timeout:    timeout,
 		lastAccess: time.Now(),
 	}
+	cb.cfgThreshold.Store(int64(threshold))
+	cb.cfgTimeout.Store(int64(timeout))
+	return cb
 }
 
-// UpdateConfig 支持热更新时动态调整已有熔断器的阈值与超时参数。
+// UpdateConfig 支持热更新时动态调整已有熔断器的阈值与超时参数（未变化时零锁快路径返回）。
 func (cb *CircuitBreaker) UpdateConfig(threshold int, timeout time.Duration) {
 	if threshold <= 0 {
 		threshold = 5
@@ -77,9 +84,14 @@ func (cb *CircuitBreaker) UpdateConfig(threshold int, timeout time.Duration) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
+	if cb.cfgThreshold.Load() == int64(threshold) && cb.cfgTimeout.Load() == int64(timeout) {
+		return
+	}
 	cb.mu.Lock()
 	cb.threshold = threshold
 	cb.timeout = timeout
+	cb.cfgThreshold.Store(int64(threshold))
+	cb.cfgTimeout.Store(int64(timeout))
 	cb.mu.Unlock()
 }
 

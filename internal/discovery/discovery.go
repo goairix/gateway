@@ -6,6 +6,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // 服务实例状态常量
@@ -54,7 +55,8 @@ func (si ServiceInstance) IsAvailable() bool {
 // InstanceSnapshot 是可用实例的只读视图，可在注册信息变动后继续读取。
 type InstanceSnapshot struct {
 	instances []ServiceInstance
-	immutable bool // Built-in sources retain read-only storage across lookups.
+	regTimes  []time.Time // 预解析的 RegisteredAt，消除慢启动热路径的重复 time.Parse
+	immutable bool        // Built-in sources retain read-only storage across lookups.
 }
 
 // ViewInstances 将现有实例列表作为只读视图。视图存续期间，调用方必须保持列表及元数据不变。
@@ -62,9 +64,20 @@ func ViewInstances(instances []ServiceInstance) InstanceSnapshot {
 	return InstanceSnapshot{instances: instances}
 }
 
-// NewImmutableSnapshot 创建受保护的不可变实例快照，供各服务发现后端实现发布只读视图。
+// NewImmutableSnapshot 创建受保护的不可变实例快照，并预解析 RegisteredAt 时间戳供慢启动零开销读取。
 func NewImmutableSnapshot(instances []ServiceInstance) InstanceSnapshot {
-	return InstanceSnapshot{instances: instances, immutable: true}
+	var regTimes []time.Time
+	for i, inst := range instances {
+		if inst.RegisteredAt != "" {
+			if ts, err := time.Parse(time.RFC3339Nano, inst.RegisteredAt); err == nil {
+				if regTimes == nil {
+					regTimes = make([]time.Time, len(instances))
+				}
+				regTimes[i] = ts
+			}
+		}
+	}
+	return InstanceSnapshot{instances: instances, regTimes: regTimes, immutable: true}
 }
 
 func (s InstanceSnapshot) Len() int { return len(s.instances) }
@@ -76,6 +89,19 @@ func (s InstanceSnapshot) ID(i int) string { return s.instances[i].ID }
 func (s InstanceSnapshot) ControlID(i int) string { return s.instances[i].EffectiveControlID() }
 
 func (s InstanceSnapshot) RegisteredAt(i int) string { return s.instances[i].RegisteredAt }
+
+// RegisteredAtTime 返回预解析的注册时间（零分配）；若快照由 ViewInstances 构建则按需解析。
+func (s InstanceSnapshot) RegisteredAtTime(i int) time.Time {
+	if i < len(s.regTimes) {
+		return s.regTimes[i]
+	}
+	if raw := s.instances[i].RegisteredAt; raw != "" {
+		if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+			return ts
+		}
+	}
+	return time.Time{}
+}
 
 // Instance 返回独立副本，调用方可以修改实例及其元数据。
 func (s InstanceSnapshot) Instance(i int) ServiceInstance {

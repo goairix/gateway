@@ -263,8 +263,13 @@ func (rt *resilientRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 	maxAttempts := 1 + rt.retryCount
 	current := rt.initial
 	var release func()
-	tried := make(map[string]struct{}, maxAttempts)
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 
+	var tried map[string]struct{}
 	var lastResp *http.Response
 	var lastErr error
 
@@ -299,15 +304,17 @@ func (rt *resilientRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 			select {
 			case <-req.Context().Done():
 				timer.Stop()
-				if release != nil {
-					release()
-				}
 				return nil, req.Context().Err()
 			case <-timer.C:
 			}
 		}
 
-		tried[current.ID] = struct{}{}
+		if maxAttempts > 1 || rt.selectNext != nil {
+			if tried == nil {
+				tried = make(map[string]struct{}, maxAttempts+1)
+			}
+			tried[current.ID] = struct{}{}
+		}
 
 		var cb *CircuitBreaker
 		if rt.cbCfg != nil && rt.breakers != nil {
@@ -344,7 +351,11 @@ func (rt *resilientRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 			}
 		}
 
-		attemptReq := req.Clone(req.Context())
+		// 单次尝试（无重试）直接复用 ReverseProxy 已构造的出站 req，避免热路径二次深度 Clone Header。
+		attemptReq := req
+		if maxAttempts > 1 {
+			attemptReq = req.Clone(req.Context())
+		}
 		attemptReq.URL.Scheme = rt.scheme
 		if current.Metadata["scheme"] == "https" {
 			attemptReq.URL.Scheme = "https"
@@ -371,15 +382,9 @@ func (rt *resilientRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 			continue
 		}
 
-		if release != nil {
-			release()
-		}
 		return resp, err
 	}
 
-	if release != nil {
-		release()
-	}
 	if lastResp == nil && lastErr == nil {
 		lastErr = errors.New("upstream request aborted before response")
 	}

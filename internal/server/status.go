@@ -65,14 +65,20 @@ func (st *servingState) release() {
 	}
 }
 
-func (s *Server) acquireState() *servingState {
+func (s *Server) acquireState() (*servingState, bool) {
+	// 无 authClosers 的热路径直接无锁原子读取，避免每请求 4 次全局原子写。
+	if st := s.handler.Load(); st != nil && len(st.authClosers) == 0 {
+		return st, false
+	}
 	s.stateMu.RLock()
 	st := s.handler.Load()
-	if st != nil {
+	tracked := false
+	if st != nil && len(st.authClosers) > 0 {
 		st.refs.Add(1)
+		tracked = true
 	}
 	s.stateMu.RUnlock()
-	return st
+	return st, tracked
 }
 
 func (s *Server) activate(cfg *config.Config) {

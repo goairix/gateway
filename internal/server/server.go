@@ -32,24 +32,26 @@ type Server struct {
 	stateMu    sync.RWMutex // 保护 servingState 引用计数获取与热更新切换不竞态
 	reloadMu   sync.Mutex
 	healthPath string
-	dispatcher *proxy.Dispatcher
-	leastConn  *loadbalancer.LeastConn
-	baseCtx    context.Context
-	baseCancel context.CancelFunc
-	shutting   atomic.Bool
+	dispatcher   *proxy.Dispatcher
+	leastConn    *loadbalancer.LeastConn
+	streamCtx    context.Context
+	streamCancel context.CancelFunc
+	shutting     atomic.Bool
 }
 
 // New 创建网关服务器，组装完整的请求处理管线
 func New(cfg *config.Config, disc discovery.Discovery) *Server {
-	baseCtx, baseCancel := context.WithCancel(context.Background())
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	dispatcher := proxy.NewDispatcher()
+	dispatcher.SetStreamContext(streamCtx)
 	s := &Server{
-		cfg:        cfg,
-		discovery:  disc,
-		healthPath: cfg.Health.Path,
-		dispatcher: proxy.NewDispatcher(),
-		leastConn:  loadbalancer.NewLeastConn(),
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
+		cfg:          cfg,
+		discovery:    disc,
+		healthPath:   cfg.Health.Path,
+		dispatcher:   dispatcher,
+		leastConn:    loadbalancer.NewLeastConn(),
+		streamCtx:    streamCtx,
+		streamCancel: streamCancel,
 	}
 	if s.healthPath == "" {
 		s.healthPath = "/health"
@@ -77,15 +79,16 @@ func New(cfg *config.Config, disc discovery.Discovery) *Server {
 	s.httpServer = &http.Server{
 		Addr: cfg.Server.Listen,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			state := s.acquireState()
+			state, tracked := s.acquireState()
 			if state == nil {
 				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 				return
 			}
-			defer state.release()
+			if tracked {
+				defer state.release()
+			}
 			state.handler.ServeHTTP(w, r)
 		}),
-		BaseContext:       func(net.Listener) context.Context { return s.baseCtx },
 		ReadHeaderTimeout: readHeaderTimeout,
 		ReadTimeout:       readTimeout,
 		WriteTimeout:      writeTimeout,
@@ -208,16 +211,16 @@ func (s *Server) buildHandler(cfg *config.Config, traffic *trafficHistory) (http
 		handlers[route].ServeHTTP(w, req)
 	})
 
-	// 构建前置中间件链（在鉴权和重写前先清理客户端伪造的 Connection 逐跳头）
+	// 构建前置中间件链（最先清理不可信 Connection 逐跳头，避免客户端剥离刚注入的链路追踪头）
 	accessLog := middleware.NewAccessLog()
 	if traffic != nil {
 		accessLog = traffic.accessLog
 	}
 	preRoute := middleware.Chain(
+		middleware.SanitizeHopByHop(),
 		middleware.NewTracing(cfg.Telemetry.TrustLegacyHeaders),
 		accessLog,
 		middleware.NewRecovery(),
-		middleware.SanitizeHopByHop(),
 		middleware.NewCORS(cfg.CORS),
 		middleware.NewGlobalIPFilter(cfg.IPFilter, ipExtractor),
 	)
@@ -273,13 +276,22 @@ func (s *Server) Serve(listener net.Listener) error {
 }
 
 // Shutdown 优雅关闭 HTTP 服务器，同时通知活跃的 SSE 流、WebSocket 隧道与在途镜像请求有序退出。
+// 普通在途 HTTP 请求由 httpServer.Shutdown 正常排空（不会被提前取消上下文），长连接 SSE/WS 并发收尾。
 func (s *Server) Shutdown(ctx context.Context) error {
 	slog.Info("网关正在关闭")
 	s.shutting.Store(true)
-	// 先取消 BaseContext，让长连接 SSE 流与异步镜像请求感知关闭信号；并优雅关闭 WebSocket 连接。
-	s.baseCancel()
-	wsErr := s.dispatcher.Shutdown(ctx)
+	// 先取消独立的长连接上下文（仅通知 SSE 流与异步镜像退出，不中断普通在途 HTTP 请求），并并发执行 HTTP 排空与 WS 收尾。
+	s.streamCancel()
+
+	var wsErr error
+	wsDone := make(chan struct{})
+	go func() {
+		defer close(wsDone)
+		wsErr = s.dispatcher.Shutdown(ctx)
+	}()
+
 	httpErr := s.httpServer.Shutdown(ctx)
+	<-wsDone
 	if state := s.handler.Load(); state != nil {
 		for _, m := range state.mirrorers {
 			m.WaitContext(ctx)
@@ -370,7 +382,7 @@ func (s *Server) routeHandler(cfg *config.Config, route *config.RouteConfig, loo
 		if trErr != nil {
 			slog.Warn("构建流量镜像 TLS 传输层失败，使用默认传输层", "route", route.Name, "error", trErr)
 		}
-		mirrorer = proxy.NewMirrorerWithContext(s.baseCtx, *route.Mirror, tr)
+		mirrorer = proxy.NewMirrorerWithContext(s.streamCtx, *route.Mirror, tr)
 		mirrorBalancer = loadbalancer.NewRoundRobin()
 	}
 
@@ -435,7 +447,9 @@ func (s *Server) routeHandler(cfg *config.Config, route *config.RouteConfig, loo
 			}
 		}
 
-		req = req.WithContext(proxy.WithResolvedService(req.Context(), serviceName))
+		if route.CircuitBreaker != nil && route.CircuitBreaker.Enabled && serviceName != route.Service {
+			req = req.WithContext(proxy.WithResolvedService(req.Context(), serviceName))
+		}
 		s.dispatcher.ForwardWithSelector(w, req, route, instance, selectNext)
 	})
 

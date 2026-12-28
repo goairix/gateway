@@ -39,8 +39,16 @@ var sseTransport = &http.Transport{
 type SSEProxy struct {
 	mu            sync.RWMutex
 	defaults      config.SSEConfig
+	streamCtx     context.Context
 	tlsMu         sync.RWMutex
 	tlsTransports map[discovery.TLSConfig]*http.Transport
+}
+
+// SetStreamContext 绑定停机取消上下文，使优雅关闭时可独立中止长连接 SSE 而不打断普通 HTTP 请求排空。
+func (p *SSEProxy) SetStreamContext(ctx context.Context) {
+	p.mu.Lock()
+	p.streamCtx = ctx
+	p.mu.Unlock()
 }
 
 // Configure 设置独立使用 Forward 时的默认配置（并发安全）。
@@ -126,6 +134,19 @@ func (p *SSEProxy) forward(w http.ResponseWriter, r *http.Request, instance *dis
 	}
 	if instance.Metadata["scheme"] == "https" {
 		scheme = "https"
+	}
+
+	p.mu.RLock()
+	streamCtx := p.streamCtx
+	p.mu.RUnlock()
+	if streamCtx != nil {
+		sseReqCtx, sseCancel := context.WithCancel(r.Context())
+		stopAfter := context.AfterFunc(streamCtx, sseCancel)
+		defer func() {
+			stopAfter()
+			sseCancel()
+		}()
+		r = r.WithContext(sseReqCtx)
 	}
 
 	target := &url.URL{

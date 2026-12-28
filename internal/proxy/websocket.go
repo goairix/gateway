@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/tls"
 	"io"
 	"log/slog"
 	"net"
@@ -11,15 +12,15 @@ import (
 	"sync"
 	"time"
 
-	"github.com/goairix/gateway/internal/discovery"
 	"github.com/goairix/gateway/internal/config"
+	"github.com/goairix/gateway/internal/discovery"
 	"github.com/goairix/gateway/internal/router"
 	"github.com/gorilla/websocket"
 )
 
 const defaultWSMaxMessageBytes int64 = 16 << 20 // 16 MiB 单消息上限，防止恶意大帧 OOM
 
-// WebSocketProxy WebSocket 透明代理，支持来源校验（防 CSWSH）、心跳检测、连接数限制与优雅关闭。
+// WebSocketProxy WebSocket 透明代理，支持来源校验（防 CSWSH）、心跳检测、TLS 配置缓存、连接数限制与优雅关闭。
 type WebSocketProxy struct {
 	mu             sync.Mutex
 	defaults       config.WebSocketConfig
@@ -28,13 +29,54 @@ type WebSocketProxy struct {
 	nextConnID     uint64
 	conns          map[uint64]func()
 	wg             sync.WaitGroup
+
+	tlsMu      sync.RWMutex
+	tlsConfigs map[discovery.TLSConfig]*tls.Config
 }
 
 // NewWebSocketProxy 创建 WebSocket 代理实例
 func NewWebSocketProxy() *WebSocketProxy {
 	return &WebSocketProxy{
-		conns: make(map[uint64]func()),
+		conns:      make(map[uint64]func()),
+		tlsConfigs: make(map[discovery.TLSConfig]*tls.Config),
 	}
+}
+
+// ResetTLSTransports 在配置热更新时清空缓存的 WebSocket 上游 TLS 配置，使证书轮换生效。
+func (p *WebSocketProxy) ResetTLSTransports() {
+	if p == nil {
+		return
+	}
+	p.tlsMu.Lock()
+	p.tlsConfigs = make(map[discovery.TLSConfig]*tls.Config)
+	p.tlsMu.Unlock()
+}
+
+func (p *WebSocketProxy) tlsConfigFor(tlsCfg *discovery.TLSConfig) (*tls.Config, bool, error) {
+	if tlsCfg == nil || (!tlsCfg.Enabled && tlsCfg.CAFile == "" && tlsCfg.CertFile == "" && tlsCfg.KeyFile == "" && tlsCfg.ServerName == "" && !tlsCfg.InsecureSkipVerify) {
+		return nil, false, nil
+	}
+	key := *tlsCfg
+	p.tlsMu.RLock()
+	cached := p.tlsConfigs[key]
+	p.tlsMu.RUnlock()
+	if cached != nil {
+		return cached, true, nil
+	}
+	built, err := tlsCfg.BuildTLSConfig()
+	if err != nil {
+		return nil, false, err
+	}
+	p.tlsMu.Lock()
+	if p.tlsConfigs == nil {
+		p.tlsConfigs = make(map[discovery.TLSConfig]*tls.Config)
+	}
+	if cached = p.tlsConfigs[key]; cached == nil {
+		p.tlsConfigs[key] = built
+		cached = built
+	}
+	p.tlsMu.Unlock()
+	return cached, true, nil
 }
 
 // Configure 配置 WebSocket 代理参数（心跳间隔和最大连接数）
@@ -69,15 +111,19 @@ func (p *WebSocketProxy) checkOrigin(r *http.Request) bool {
 			return true
 		}
 	}
-	// 默认同源校验
+	// 默认同源校验（同时核对 Host 与 Scheme，防止 https 网关被 http 同域名 Origin 降级连接）
 	u, err := url.Parse(origin)
 	if err != nil {
 		return false
 	}
-	return strings.EqualFold(u.Host, r.Host)
+	wantScheme := "http"
+	if r.TLS != nil {
+		wantScheme = "https"
+	}
+	return strings.EqualFold(u.Scheme, wantScheme) && strings.EqualFold(u.Host, r.Host)
 }
 
-// Shutdown 优雅关闭所有活跃的 WebSocket 隧道连接并等待其退出。
+// Shutdown 并发优雅关闭所有活跃的 WebSocket 隧道连接并等待其退出。
 func (p *WebSocketProxy) Shutdown(ctx context.Context) error {
 	p.mu.Lock()
 	stops := make([]func(), 0, len(p.conns))
@@ -85,12 +131,14 @@ func (p *WebSocketProxy) Shutdown(ctx context.Context) error {
 		stops = append(stops, stop)
 	}
 	p.mu.Unlock()
+	var stopWG sync.WaitGroup
 	for _, stop := range stops {
-		stop()
+		stopWG.Go(stop)
 	}
 
 	done := make(chan struct{})
 	go func() {
+		stopWG.Wait()
 		p.wg.Wait()
 		close(done)
 	}()
@@ -140,14 +188,14 @@ func (p *WebSocketProxy) forward(
 	scheme := "ws"
 	dialer := *websocket.DefaultDialer
 	dialer.HandshakeTimeout = 10 * time.Second
-	if upstreamTLS != nil && (upstreamTLS.Enabled || upstreamTLS.CAFile != "" || upstreamTLS.CertFile != "" || upstreamTLS.InsecureSkipVerify) {
-		tlsCfg, err := upstreamTLS.BuildTLSConfig()
-		if err != nil {
-			slog.Error("构建 WebSocket 上游 TLS 配置失败", "error", err)
-			_ = clientConn.WriteControl(websocket.CloseMessage,
-				websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "后端服务不可用"), time.Now().Add(time.Second))
-			return
-		}
+	tlsCfg, useTLS, tlsErr := p.tlsConfigFor(upstreamTLS)
+	if tlsErr != nil {
+		slog.Error("构建 WebSocket 上游 TLS 配置失败", "error", tlsErr)
+		_ = clientConn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "后端服务不可用"), time.Now().Add(time.Second))
+		return
+	}
+	if useTLS {
 		dialer.TLSClientConfig = tlsCfg
 		scheme = "wss"
 	} else if instance.Metadata["scheme"] == "https" || instance.Metadata["scheme"] == "wss" {

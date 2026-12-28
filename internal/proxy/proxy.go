@@ -37,13 +37,21 @@ func WithResolvedService(ctx context.Context, serviceName string) context.Contex
 	return context.WithValue(ctx, resolvedServiceKey{}, serviceName)
 }
 
-// ResetTLSTransports 在配置热更新时重置上游 TLS 连接池，释放旧连接并重新加载轮换后的证书。
+// ResetTLSTransports 在配置热更新时重置上游 TLS 连接池与配置缓存，释放旧连接并重新加载轮换后的证书。
 func (d *Dispatcher) ResetTLSTransports() {
 	if d == nil {
 		return
 	}
 	d.httpProxy.ResetTLSTransports()
 	d.sseProxy.ResetTLSTransports()
+	d.wsProxy.ResetTLSTransports()
+}
+
+// SetStreamContext 绑定长连接 SSE 的独立停机取消上下文（与普通 HTTP 请求排空解耦）。
+func (d *Dispatcher) SetStreamContext(ctx context.Context) {
+	if d != nil && d.sseProxy != nil {
+		d.sseProxy.SetStreamContext(ctx)
+	}
 }
 
 // TransportFor 返回匹配指定上游 TLS 配置的复用 HTTP 传输层（供流量镜像等旁路使用）。
