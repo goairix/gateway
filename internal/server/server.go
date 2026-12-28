@@ -3,17 +3,19 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/goairix/gateway/internal/config"
 	"github.com/goairix/gateway/discovery"
-	"github.com/goairix/gateway/internal/middleware"
+	"github.com/goairix/gateway/internal/config"
 	"github.com/goairix/gateway/internal/health"
+	"github.com/goairix/gateway/internal/middleware"
 	"github.com/goairix/gateway/internal/proxy"
 	"github.com/goairix/gateway/internal/router"
 	"github.com/goairix/gateway/internal/router/loadbalancer"
@@ -25,23 +27,37 @@ type Server struct {
 	httpServer *http.Server
 	discovery  discovery.Discovery
 	handler    atomic.Pointer[servingState]
+	reloadMu   sync.Mutex
 	healthPath string
 	dispatcher *proxy.Dispatcher
 	leastConn  *loadbalancer.LeastConn
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	shutting   atomic.Bool
 }
 
 // New 创建网关服务器，组装完整的请求处理管线
 func New(cfg *config.Config, disc discovery.Discovery) *Server {
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:        cfg,
 		discovery:  disc,
 		healthPath: cfg.Health.Path,
 		dispatcher: proxy.NewDispatcher(),
 		leastConn:  loadbalancer.NewLeastConn(),
+		baseCtx:    baseCtx,
+		baseCancel: baseCancel,
+	}
+	if s.healthPath == "" {
+		s.healthPath = "/health"
 	}
 
 	s.activate(cfg)
 
+	readHeaderTimeout := cfg.Server.ReadHeaderTimeout
+	if readHeaderTimeout == 0 {
+		readHeaderTimeout = 5 * time.Second
+	}
 	readTimeout := cfg.Server.ReadTimeout
 	if readTimeout == 0 {
 		readTimeout = 15 * time.Second
@@ -60,9 +76,11 @@ func New(cfg *config.Config, disc discovery.Discovery) *Server {
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			s.handler.Load().handler.ServeHTTP(w, r)
 		}),
-		ReadTimeout:  readTimeout,
-		WriteTimeout: writeTimeout,
-		IdleTimeout:  idleTimeout,
+		BaseContext:       func(net.Listener) context.Context { return s.baseCtx },
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       idleTimeout,
 	}
 	return s
 }
@@ -74,6 +92,9 @@ func (s *Server) Reload(newCfg *config.Config) {
 
 // ReloadApplied activates the request pipeline and identifies resources still using their startup settings.
 func (s *Server) ReloadApplied(newCfg *config.Config) ([]string, error) {
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+
 	s.activate(newCfg)
 	var pending []string
 	for _, setting := range []struct {
@@ -81,10 +102,12 @@ func (s *Server) ReloadApplied(newCfg *config.Config) ([]string, error) {
 		changed bool
 	}{
 		{"server.listen", newCfg.Server.Listen != s.cfg.Server.Listen},
+		{"server.read_header_timeout", newCfg.Server.ReadHeaderTimeout != s.cfg.Server.ReadHeaderTimeout},
 		{"server.read_timeout", newCfg.Server.ReadTimeout != s.cfg.Server.ReadTimeout},
 		{"server.write_timeout", newCfg.Server.WriteTimeout != s.cfg.Server.WriteTimeout},
 		{"server.idle_timeout", newCfg.Server.IdleTimeout != s.cfg.Server.IdleTimeout},
 		{"server.shutdown_timeout", newCfg.Server.ShutdownTimeout != s.cfg.Server.ShutdownTimeout},
+		{"server.tls", !reflect.DeepEqual(newCfg.Server.TLS, s.cfg.Server.TLS)},
 		{"discovery", !reflect.DeepEqual(newCfg.Discovery, s.cfg.Discovery)},
 		{"config_center", !reflect.DeepEqual(newCfg.ConfigCenter, s.cfg.ConfigCenter)},
 		{"health.path", newCfg.Health.Path != s.cfg.Health.Path},
@@ -106,12 +129,15 @@ func (s *Server) ReloadApplied(newCfg *config.Config) ([]string, error) {
 
 // buildHandler 根据配置构建完整的请求处理管线
 func (s *Server) buildHandler(cfg *config.Config, traffic *trafficHistory) http.Handler {
+	s.dispatcher.SetAllowedOrigins(cfg.CORS.AllowedOrigins)
+	ipExtractor := middleware.NewClientIPExtractor(cfg.Server.TrustedProxies)
+
 	r := router.New(cfg.Routes)
 	prefix := cfg.Server.EffectiveRoutePrefix()
 	lookup := discovery.WithServiceControls(snapshotLookup(s.discovery), cfg.ServiceControls)
 	handlers := make(map[*config.RouteConfig]http.Handler, len(cfg.Routes))
 	for route := range r.Routes {
-		handlers[route] = s.routeHandler(cfg, route, lookup)
+		handlers[route] = s.routeHandler(cfg, route, lookup, ipExtractor)
 	}
 	type matchedRouteKey struct{}
 	resolve := func(req *http.Request) *config.RouteConfig {
@@ -140,23 +166,32 @@ func (s *Server) buildHandler(cfg *config.Config, traffic *trafficHistory) http.
 		handlers[route].ServeHTTP(w, req)
 	})
 
-	// 构建前置中间件链
+	// 构建前置中间件链（在鉴权和重写前先清理客户端伪造的 Connection 逐跳头）
 	accessLog := middleware.NewAccessLog()
 	if traffic != nil {
 		accessLog = traffic.accessLog
 	}
 	preRoute := middleware.Chain(
-		middleware.NewTracing(),
+		middleware.NewTracing(cfg.Telemetry.TrustLegacyHeaders),
 		accessLog,
 		middleware.NewRecovery(),
+		middleware.SanitizeHopByHop(),
 		middleware.NewCORS(cfg.CORS),
-		middleware.NewGlobalIPFilter(cfg.IPFilter),
+		middleware.NewGlobalIPFilter(cfg.IPFilter, ipExtractor),
 	)
 
-	// 健康检查端点绕过中间件
+	// 健康检查与 K8s 探针端点绕过业务中间件：
+	// - /livez: 进程存活探针（不依赖外部存储）
+	// - /readyz: 流量就绪探针（基于本地路由就绪状态，不因 etcd 短暂抖动摘掉所有 Pod）
+	// - health.path (默认 /health): 脱敏后的综合健康状态（不对外暴露内部错误明细）
 	checkers := buildHealthCheckers(cfg, s.discovery)
 	mux := http.NewServeMux()
-	mux.HandleFunc(s.healthPath, health.Handler(checkers...))
+	mux.HandleFunc("/livez", health.LiveHandler())
+	mux.HandleFunc("/readyz", health.ReadyHandler(func() bool {
+		return !s.shutting.Load() && s.handler.Load() != nil
+	}))
+	mux.HandleFunc(s.healthPath, health.PublicHandler(checkers...))
+
 	var handler http.Handler = preRoute(coreHandler)
 	if s.cfg.Metrics.Enabled {
 		instrumented := middleware.NewMetrics(func(req *http.Request) (string, string) {
@@ -175,30 +210,41 @@ func (s *Server) buildHandler(cfg *config.Config, traffic *trafficHistory) http.
 	return mux
 }
 
-// Start 启动 HTTP 服务器
+// Start 启动 HTTP(S) 服务器
 func (s *Server) Start() error {
+	if s.cfg.Server.TLS != nil && s.cfg.Server.TLS.Enabled {
+		slog.Info("网关启动 (HTTPS)", "addr", s.cfg.Server.Listen)
+		return s.httpServer.ListenAndServeTLS(s.cfg.Server.TLS.CertFile, s.cfg.Server.TLS.KeyFile)
+	}
 	slog.Info("网关启动", "addr", s.cfg.Server.Listen)
 	return s.httpServer.ListenAndServe()
 }
 
 // Serve accepts requests on a listener already bound during startup.
 func (s *Server) Serve(listener net.Listener) error {
+	if s.cfg.Server.TLS != nil && s.cfg.Server.TLS.Enabled {
+		slog.Info("网关启动 (HTTPS)", "addr", listener.Addr())
+		return s.httpServer.ServeTLS(listener, s.cfg.Server.TLS.CertFile, s.cfg.Server.TLS.KeyFile)
+	}
 	slog.Info("网关启动", "addr", listener.Addr())
 	return s.httpServer.Serve(listener)
 }
 
-// Shutdown 优雅关闭 HTTP 服务器
+// Shutdown 优雅关闭 HTTP 服务器，同时通知活跃的 SSE 流与被 Hijack 的 WebSocket 隧道有序退出。
 func (s *Server) Shutdown(ctx context.Context) error {
 	slog.Info("网关正在关闭")
-	return s.httpServer.Shutdown(ctx)
+	s.shutting.Store(true)
+	// 先取消 BaseContext，让长连接 SSE 流感知关闭信号；并优雅关闭 WebSocket 连接。
+	s.baseCancel()
+	wsErr := s.dispatcher.Shutdown(ctx)
+	httpErr := s.httpServer.Shutdown(ctx)
+	return errors.Join(httpErr, wsErr)
 }
 
 type lookupInstances func(string) (discovery.InstanceSnapshot, error)
 
 func snapshotLookup(disc discovery.Discovery) lookupInstances {
-	if source, ok := disc.(interface {
-		GetSnapshot(string) (discovery.InstanceSnapshot, error)
-	}); ok {
+	if source, ok := disc.(discovery.Snapshotter); ok {
 		return source.GetSnapshot
 	}
 	return func(name string) (discovery.InstanceSnapshot, error) {
@@ -211,51 +257,69 @@ type snapshotBalancer interface {
 	SelectSnapshot(discovery.InstanceSnapshot, *http.Request) (*discovery.ServiceInstance, error)
 }
 
-func (s *Server) routeBalancer(strategy string) snapshotBalancer {
-	switch strategy {
+func (s *Server) newRouteBalancers(route *config.RouteConfig, ipExtractor *middleware.ClientIPExtractor) func(serviceName string) snapshotBalancer {
+	switch route.LoadBalancer {
 	case "weighted":
-		return loadbalancer.NewWeightedRoundRobin()
+		// 按目标服务独立维护平滑加权轮询状态，防止灰度分流在主/灰度服务间切换时破坏权重计数。
+		byService := map[string]snapshotBalancer{
+			route.Service: loadbalancer.NewWeightedRoundRobin(),
+		}
+		for _, c := range route.Canary {
+			if c.Service != "" {
+				if _, exists := byService[c.Service]; !exists {
+					byService[c.Service] = loadbalancer.NewWeightedRoundRobin()
+				}
+			}
+		}
+		var mu sync.RWMutex
+		return func(serviceName string) snapshotBalancer {
+			mu.RLock()
+			b := byService[serviceName]
+			mu.RUnlock()
+			if b != nil {
+				return b
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if b = byService[serviceName]; b != nil {
+				return b
+			}
+			b = loadbalancer.NewWeightedRoundRobin()
+			byService[serviceName] = b
+			return b
+		}
 	case "random":
-		return loadbalancer.NewRandom()
+		b := loadbalancer.NewRandom()
+		return func(string) snapshotBalancer { return b }
 	case "ip_hash":
-		return loadbalancer.NewIPHash()
+		b := loadbalancer.NewIPHash(ipExtractor.Extract)
+		return func(string) snapshotBalancer { return b }
 	case "least_conn":
-		return s.leastConn
+		return func(string) snapshotBalancer { return s.leastConn }
 	default:
-		return loadbalancer.NewRoundRobin()
+		b := loadbalancer.NewRoundRobin()
+		return func(string) snapshotBalancer { return b }
 	}
 }
 
-type selectedInstanceKey struct{}
-
-func (s *Server) routeHandler(cfg *config.Config, route *config.RouteConfig, lookup lookupInstances) http.Handler {
-	balancer := s.routeBalancer(route.LoadBalancer)
-	forward := func(w http.ResponseWriter, req *http.Request, instance *discovery.ServiceInstance) {
-		s.dispatcher.Forward(w, req, route, instance)
-	}
-	if wrap := buildPostRouteMiddleware(cfg, route); wrap != nil {
-		// 保留先选实例、再执行鉴权和重写的顺序；处理链只在配置变更时构建。
-		next := wrap(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			s.dispatcher.Forward(w, req, route, req.Context().Value(selectedInstanceKey{}).(*discovery.ServiceInstance))
-		}))
-		forward = func(w http.ResponseWriter, req *http.Request, instance *discovery.ServiceInstance) {
-			next.ServeHTTP(w, req.WithContext(context.WithValue(req.Context(), selectedInstanceKey{}, instance)))
-		}
-	}
+func (s *Server) routeHandler(cfg *config.Config, route *config.RouteConfig, lookup lookupInstances, ipExtractor *middleware.ClientIPExtractor) http.Handler {
+	getBalancer := s.newRouteBalancers(route, ipExtractor)
 	maxSize := cfg.Server.MaxRequestBodySize
 	if route.MaxRequestBodySize != nil {
 		maxSize = *route.MaxRequestBodySize
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+
+	upstreamHandler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		serviceName := router.ResolveCanary(route.Canary, route.Service, req)
 		instances, err := lookup(serviceName)
 		if err != nil || instances.Len() == 0 {
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 			return
 		}
+		balancer := getBalancer(serviceName)
 		var instance *discovery.ServiceInstance
+		var release func()
 		if lc, ok := balancer.(*loadbalancer.LeastConn); ok {
-			var release func()
 			instance, release, err = lc.Acquire(serviceName, instances)
 			if err == nil {
 				defer release()
@@ -267,33 +331,74 @@ func (s *Server) routeHandler(cfg *config.Config, route *config.RouteConfig, loo
 			http.Error(w, "no available instance", http.StatusServiceUnavailable)
 			return
 		}
-		if route.Type != "websocket" && route.Type != "sse" && maxSize > 0 {
-			req.Body = http.MaxBytesReader(w, req.Body, maxSize)
+
+		var selectNext proxy.InstanceSelector
+		if instances.Len() > 1 && (route.Retry.Count > 0 || (route.CircuitBreaker != nil && route.CircuitBreaker.Enabled)) {
+			selectNext = func(exclude map[string]struct{}) (*discovery.ServiceInstance, func(), error) {
+				// 从当前快照筛选尚未尝试过的实例进行故障转移。
+				var candidates []discovery.ServiceInstance
+				for i := 0; i < instances.Len(); i++ {
+					if _, skip := exclude[instances.ID(i)]; !skip {
+						candidates = append(candidates, instances.Instance(i))
+					}
+				}
+				if len(candidates) == 0 {
+					return nil, nil, errors.New("no alternative instance")
+				}
+				altSnap := discovery.ViewInstances(candidates)
+				if lc, ok := balancer.(*loadbalancer.LeastConn); ok {
+					return lc.Acquire(serviceName, altSnap)
+				}
+				inst, selErr := balancer.SelectSnapshot(altSnap, req)
+				return inst, nil, selErr
+			}
 		}
-		forward(w, req, instance)
+
+		s.dispatcher.ForwardWithSelector(w, req, route, instance, selectNext)
 	})
+
+	// 先执行路由级安全与流量中间件（IPFilter / RateLimit / Auth / RequestSign / Rewrite），
+	// 再执行上游实例选择与 LeastConn 占槽，避免未认证或被限流请求探测后端或耗尽连接槽。
+	var handler http.Handler = upstreamHandler
+	if wrap := buildPostRouteMiddleware(cfg, route, ipExtractor); wrap != nil {
+		handler = wrap(handler)
+	}
+	if route.Type != "websocket" && route.Type != "sse" && maxSize > 0 {
+		next := handler
+		handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			req.Body = http.MaxBytesReader(w, req.Body, maxSize)
+			next.ServeHTTP(w, req)
+		})
+	}
+	return handler
 }
 
-// buildPostRouteMiddleware 构建路由级后置中间件链
-func buildPostRouteMiddleware(cfg *config.Config, route *config.RouteConfig) middleware.Middleware {
+// buildPostRouteMiddleware 构建路由级中间件链
+func buildPostRouteMiddleware(cfg *config.Config, route *config.RouteConfig, ipExtractor *middleware.ClientIPExtractor) middleware.Middleware {
 	var mws []middleware.Middleware
 
 	// 路由级 IP 过滤
 	if route.Middleware.IPFilter != nil {
-		mws = append(mws, middleware.NewRouteIPFilter(*route.Middleware.IPFilter))
+		mws = append(mws, middleware.NewRouteIPFilter(*route.Middleware.IPFilter, ipExtractor))
 	}
 
-	// 认证
+	// 限流（放在认证之前防止暴力破解认证接口）
+	if route.Middleware.RateLimit != nil && route.Middleware.RateLimit.Enabled {
+		mws = append(mws, middleware.NewRateLimit(cfg.RateLimit, *route.Middleware.RateLimit, route.Name, ipExtractor))
+	}
+
+	// 认证（若路由要求认证但方案缺失，fail-closed 返回 500 而非静默跳过）
 	if route.Middleware.Auth != nil {
 		scheme, ok := cfg.AuthSchemes[route.Middleware.Auth.Scheme]
 		if ok {
 			mws = append(mws, middleware.NewAuth(scheme, *route.Middleware.Auth, route.Prefix))
+		} else if route.Middleware.Auth.RequiresScheme() {
+			mws = append(mws, func(http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					http.Error(w, "认证方案配置缺失", http.StatusInternalServerError)
+				})
+			})
 		}
-	}
-
-	// 限流
-	if route.Middleware.RateLimit != nil && route.Middleware.RateLimit.Enabled {
-		mws = append(mws, middleware.NewRateLimit(cfg.RateLimit, *route.Middleware.RateLimit, route.Name))
 	}
 
 	// 请求签名验证

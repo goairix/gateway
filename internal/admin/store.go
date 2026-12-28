@@ -516,5 +516,26 @@ func (s *Store) Change(ctx context.Context, c Change, actor string, commit bool)
 	if !result.Succeeded {
 		return nil, ErrConflict
 	}
+	s.pruneHistory(ctx, 100)
 	return changes, nil
+}
+
+// pruneHistory 保留最近 keep 条发布历史与快照，避免 etcd 键空间无限增长。
+func (s *Store) pruneHistory(ctx context.Context, keep int) {
+	if s.client == nil || keep <= 0 {
+		return
+	}
+	prefix := s.key + "/admin/history/"
+	res, err := s.client.Get(ctx, prefix, clientv3.WithPrefix(), clientv3.WithSort(clientv3.SortByCreateRevision, clientv3.SortDescend), clientv3.WithKeysOnly())
+	if err != nil || len(res.Kvs) <= keep {
+		return
+	}
+	for _, kv := range res.Kvs[keep:] {
+		histKey := string(kv.Key)
+		id := strings.TrimPrefix(histKey, prefix)
+		_, _ = s.client.Delete(ctx, histKey)
+		if id != "" {
+			_, _ = s.client.Delete(ctx, s.key+"/admin/snapshots/"+id)
+		}
+	}
 }

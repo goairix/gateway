@@ -34,7 +34,7 @@ func TestGlobalRoutePrefixForwardAndReload(t *testing.T) {
 		}
 	}
 	check("/v1/users/info", 200, "/users/info")
-	check("/v1/usersX", 200, "/usersX")
+	check("/v1/usersX", 404, "")
 	check("/%76%31/users/a%2Fb?tag=one&tag=a%2Bb", 200, "/users/a%2Fb?tag=one&tag=a%2Bb")
 	check("/health", 200, "")
 	for _, path := range []string{"/users/info", "/v10/users/info", "/v1%2Fusers/info", "/v1/v1/users/info", "/v1/health"} {
@@ -51,7 +51,7 @@ func TestGlobalRoutePrefixForwardAndReload(t *testing.T) {
 	check("/v2/users", 200, "/")
 
 	next.Routes[0].Middleware.Auth = &config.RouteAuthConfig{Scheme: "test", Mode: "required", Rules: []config.AuthRuleConfig{{Path: "/free", Mode: "none"}}}
-	next.AuthSchemes = map[string]config.AuthSchemeConfig{"test": {Type: "jwt", JWT: &config.JWTConfig{Header: "Authorization"}}}
+	next.AuthSchemes = map[string]config.AuthSchemeConfig{"test": {Type: "jwt", JWT: &config.JWTConfig{Header: "Authorization", Secret: "test-secret", Algorithms: []string{"HS256"}}}}
 	srv.Reload(&next)
 	check("/v2/users/free", 200, "/free")
 	check("/v2/users/private", 401, "")

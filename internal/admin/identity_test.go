@@ -10,12 +10,14 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 func testIdentity(t *testing.T, user, password string) *Identity {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "account.json")
-	data, err := json.Marshal(credentials{user, password})
+	data, err := json.Marshal(credentials{Username: user, Password: password})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +63,7 @@ func TestSessionLifecycle(t *testing.T) {
 	}
 	request("GET", "access", nil, admin, 404)
 	request("POST", "access", nil, admin, 405)
-	request("POST", "login", credentials{"viewer", "bootstrap"}, nil, 401)
+	request("POST", "login", credentials{Username: "viewer", Password: "bootstrap"}, nil, 401)
 	id.sessions[admin.Value] = time.Now().Add(-time.Minute)
 	request("GET", "session", nil, admin, 401)
 	admin = login("ops", "bootstrap")
@@ -114,5 +116,57 @@ func TestAccountFileRequiredAndReadOnly(t *testing.T) {
 	got, err := os.ReadFile(path)
 	if err != nil || !bytes.Equal(raw, got) {
 		t.Fatal("account file changed", err)
+	}
+}
+
+func TestIdentityPasswordHashAndHealthzAndRateLimit(t *testing.T) {
+	hash, err := bcrypt.GenerateFromPassword([]byte("super-secret"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "account.json")
+	data, _ := json.Marshal(credentials{Username: "ops", PasswordHash: string(hash)})
+	if err := os.WriteFile(path, data, 0400); err != nil {
+		t.Fatal(err)
+	}
+	id, err := OpenIdentity(path)
+	if err != nil {
+		t.Fatalf("OpenIdentity(password_hash) error: %v", err)
+	}
+	h := Console{Identity: id}.Handler()
+
+	// /healthz returns 200 without auth
+	hw := httptest.NewRecorder()
+	h.ServeHTTP(hw, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if hw.Code != http.StatusOK || hw.Header().Get("Content-Security-Policy") == "" {
+		t.Fatalf("unexpected /healthz response: %d headers=%v", hw.Code, hw.Header())
+	}
+
+	// Login with pre-hashed password succeeds
+	body := strings.NewReader(`{"username":"ops","password":"super-secret"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/login", body)
+	req.RemoteAddr = "10.0.0.1:1234"
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("hashed login got %d, want 200", w.Code)
+	}
+
+	// Exceeding per-IP attempt cap triggers 429 before bcrypt
+	got429 := false
+	for i := 0; i < adminMaxAttemptsPerIP+2; i++ {
+		r := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(`{"username":"ops","password":"bad"}`))
+		r.RemoteAddr = "10.0.0.99:4321"
+		r.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if rec.Code == http.StatusTooManyRequests {
+			got429 = true
+			break
+		}
+	}
+	if !got429 {
+		t.Fatal("expected per-IP rate limit 429 on admin login")
 	}
 }

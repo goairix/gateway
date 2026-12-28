@@ -81,8 +81,18 @@ func run(ctx context.Context, path, statusAddr string) (err error) {
 		if err != nil {
 			return err
 		}
-		status := &http.Server{Handler: app.server.StatusHandler(token), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
-		defer status.Close()
+		status := &http.Server{
+			Handler:           app.server.StatusHandler(token),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       5 * time.Second,
+			WriteTimeout:      5 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = status.Shutdown(shutCtx)
+		}()
 		go func() { serveErr <- status.Serve(listener) }()
 	}
 	public, err := net.Listen("tcp", cmp.Or(app.cfg.Server.Listen, ":http"))

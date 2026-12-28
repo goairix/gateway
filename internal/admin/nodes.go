@@ -132,7 +132,10 @@ func (c Console) inspectNode(ctx context.Context, node Node) nodeState {
 		result.Diagnostic = nodeReadError(err)
 		return result
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		switch resp.StatusCode {
 		case 401, 403:

@@ -185,3 +185,47 @@ func TestDiscoveryChecker_NilPinger(t *testing.T) {
 		t.Errorf("Check() error: %v, want nil for nil pinger", err)
 	}
 }
+
+func TestPublicHandler_SanitizesInternalErrors(t *testing.T) {
+	h := health.PublicHandler(&alwaysUnhealthy{name: "discovery", err: "etcd://secret-host:2379 refused"})
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	rec := httptest.NewRecorder()
+	h(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("got %d, want 503", rec.Code)
+	}
+	if body := rec.Body.String(); body == "" || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("unexpected response: %q", body)
+	}
+	var resp map[string]any
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	checks := resp["checks"].(map[string]any)
+	if checks["discovery"] != "down" {
+		t.Fatalf("public health leaked raw error: %v", checks["discovery"])
+	}
+}
+
+func TestLiveAndReadyHandlers(t *testing.T) {
+	rec := httptest.NewRecorder()
+	health.LiveHandler()(rec, httptest.NewRequest(http.MethodGet, "/livez", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("livez got %d, want 200", rec.Code)
+	}
+
+	ready := true
+	rh := health.ReadyHandler(func() bool { return ready })
+	rec2 := httptest.NewRecorder()
+	rh(rec2, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("readyz(true) got %d, want 200", rec2.Code)
+	}
+
+	ready = false
+	rec3 := httptest.NewRecorder()
+	rh(rec3, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec3.Code != http.StatusServiceUnavailable {
+		t.Fatalf("readyz(false) got %d, want 503", rec3.Code)
+	}
+}

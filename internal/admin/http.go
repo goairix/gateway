@@ -46,6 +46,9 @@ func (c Console) Handler() http.Handler {
 		panic(err)
 	}
 	mux.Handle("GET /", http.FileServerFS(dist))
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		respond(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
 	mux.HandleFunc("POST /api/login", c.login)
 	mux.HandleFunc("POST /api/logout", c.logout)
 	mux.HandleFunc("GET /api/session", c.require(c.session))
@@ -63,6 +66,8 @@ func (c Console) Handler() http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'")
 		protected.ServeHTTP(w, r)
 	})
 }

@@ -98,7 +98,7 @@ func TestGatewayMetricsExport(t *testing.T) {
 		Routes: []config.RouteConfig{
 			{Name: "metric-stream", Prefix: "/observability-test/", Service: "backend", Type: "sse", LoadBalancer: "round_robin"},
 			{Name: "metric-unavailable", Prefix: "/unavailable/", Service: "missing", Type: "http", LoadBalancer: "round_robin"},
-			{Name: "metric-ws", Prefix: "/monitoring-ws/", Service: "backend", Type: "http", LoadBalancer: "round_robin"},
+			{Name: "metric-ws", Prefix: "/monitoring-ws/", Service: "backend", Type: "websocket", LoadBalancer: "round_robin"},
 		},
 	}
 	disc := &mockDiscovery{instances: map[string][]discovery.ServiceInstance{
@@ -142,6 +142,7 @@ func TestGatewayMetricsExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	preflight.Header.Set("Origin", "https://example.com")
+	preflight.Header.Set("Access-Control-Request-Method", "GET")
 	preflightResponse, err := client.Do(preflight)
 	if err != nil {
 		t.Fatal(err)

@@ -20,7 +20,7 @@ func (c Console) login(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &creds) {
 		return
 	}
-	ok, err := c.Identity.verify(creds.Username, creds.Password)
+	ok, err := c.Identity.verifyForIP(r.RemoteAddr, creds.Username, creds.Password)
 	if err != nil {
 		fail(w, 429, err.Error())
 		return
@@ -50,7 +50,7 @@ func (c Console) require(next http.HandlerFunc) http.HandlerFunc {
 			valid = time.Now().Before(c.Identity.sessions[cookie.Value])
 			c.Identity.mu.Unlock()
 		} else if name, pass, ok := r.BasicAuth(); ok && r.URL.Path != "/api/session" && r.Header.Get("X-Gateway-Console") == "" {
-			valid, err = c.Identity.verify(name, pass)
+			valid, err = c.Identity.verifyForIP(r.RemoteAddr, name, pass)
 			if err != nil {
 				fail(w, 429, err.Error())
 				return

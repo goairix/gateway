@@ -155,7 +155,7 @@ func TestRenderPreservesUnrelatedYAML(t *testing.T) {
 }
 
 func TestPublishPatchesOnlyTimeoutNode(t *testing.T) {
-	const remote = `auth_schemes: {users: {type: api_key, api_key: {header: X-Api-Key}}}
+	const remote = `auth_schemes: {users: {type: api_key, api_key: {header: X-Api-Key, keys: [demo-key]}}}
 defaults: &defaults {auth: {scheme: users}}
 routes:
   - name: api # route comment

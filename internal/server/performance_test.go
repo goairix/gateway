@@ -98,7 +98,7 @@ func TestReloadWebSocketLimitCountsOpenTunnels(t *testing.T) {
 		defer conn.Close()
 		_, _, _ = conn.ReadMessage()
 	})
-	cfg := &config.Config{Health: config.HealthConfig{Path: "/health"}, Routes: []config.RouteConfig{{Name: "ws", Prefix: "/ws", Service: "ws"}}}
+	cfg := &config.Config{Health: config.HealthConfig{Path: "/health"}, Routes: []config.RouteConfig{{Name: "ws", Prefix: "/ws", Service: "ws", Type: "websocket"}}}
 	s := New(cfg, &mockDiscovery{instances: map[string][]discovery.ServiceInstance{"ws": {inst}}})
 	ts := httptest.NewServer(s.httpServer.Handler)
 	defer ts.Close()
