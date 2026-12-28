@@ -4,7 +4,7 @@ Gateway 是一个面向生产的高性能无状态 Go API 网关（`v1.0 GA`）�
 
 - **多注册中心支持**：内置 `static`、`etcd`、`consul`、`nacos`（兼容 v2/v3）、`k8s`（EndpointSlice）五种服务发现后端，并提供零依赖 `discovery` 抽象与驱动注册表便于扩展。
 - **配套运维台 (`gateway-admin`)**：嵌入式 React SPA，支持路由查看/模拟、etcd 事务发布与回滚、多节点配置一致性核对、服务流量管控与实时流量统计。
-- **独立客户端 SDK (`github.com/goairix/gateway/sdk`)**：独立 Go Module，供上游微服务注册、优雅排空（`draining`）与客户端服务发现。
+- **独立客户端 SDK (`github.com/goairix/gateway/sdk`)**：零第三方依赖核心模块 + 四个按需引入的独立后端子模块（`sdk/etcd`、`sdk/consul`、`sdk/nacos`、`sdk/k8s`），供上游微服务注册、优雅排空（`draining`）与客户端服务发现。
 
 ## 文档导航
 

@@ -1,12 +1,17 @@
 .PHONY: all test test-root test-sdk test-web vet build build-web bench clean
 
 GOWORK ?= off
+SDK_SUBMODULES := sdk/etcd sdk/consul sdk/nacos sdk/k8s
 
 all: vet test build
 
 vet:
 	GOWORK=$(GOWORK) go vet ./...
 	cd sdk && GOWORK=$(GOWORK) go vet ./...
+	@for m in $(SDK_SUBMODULES); do \
+		echo "=== vet $$m ==="; \
+		(cd $$m && go vet ./...); \
+	done
 
 test: test-root test-sdk
 
@@ -15,6 +20,10 @@ test-root:
 
 test-sdk:
 	cd sdk && GOWORK=$(GOWORK) go test -race -count=1 ./...
+	@for m in $(SDK_SUBMODULES); do \
+		echo "=== test $$m ==="; \
+		(cd $$m && go test -race -count=1 ./...); \
+	done
 
 test-web:
 	cd internal/admin/web && npm test

@@ -18,6 +18,10 @@ jobs:
         module:
           - .
           - sdk
+          - sdk/etcd
+          - sdk/consul
+          - sdk/nacos
+          - sdk/k8s
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -27,20 +31,32 @@ jobs:
         with:
           go-version-file: ${{ matrix.module }}/go.mod
 
+      - name: Prepare workspace for local sdk submodule testing
+        if: ${{ startsWith(matrix.module, 'sdk/') }}
+        run: |
+          go work init ./sdk ./${{ matrix.module }}
+
       - name: Vet, build, and test (${{ matrix.module }})
         working-directory: ${{ matrix.module }}
         env:
-          GOWORK: 'off'
           GOTOOLCHAIN: local
         run: |
+          if [[ "${{ matrix.module }}" == "." || "${{ matrix.module }}" == "sdk" ]]; then
+            export GOWORK=off
+          fi
           go vet ./...
           go build ./...
           go test -race -count=1 -timeout=10m ./...
 
-      - name: Dependency hygiene check
+      - name: Dependency hygiene check (root)
         if: ${{ matrix.module == '.' }}
         run: |
           ! grep -E 'file-rotatelogs|github\.com/pkg/errors|otelzap' go.mod
+
+      - name: Dependency hygiene check (sdk root zero-dep)
+        if: ${{ matrix.module == 'sdk' }}
+        run: |
+          ! grep -E '^\s*require\b' sdk/go.mod
 
   web-test:
     runs-on: ubuntu-latest
@@ -52,7 +68,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: '22'
           cache: npm

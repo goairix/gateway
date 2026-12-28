@@ -5,10 +5,11 @@ on:
     tags:
       - 'v*'
       - 'sdk/v*'
+      - 'sdk/*/v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: '为已存在的 tag 补发或更新 Release（如 v1.0.0 或 sdk/v1.0.0）'
+        description: '为已存在的 tag 补发或更新 Release（如 v1.0.0、sdk/v1.0.0、sdk/etcd/v1.0.0）'
         required: true
         type: string
       notes_only:

@@ -185,15 +185,6 @@ func newRegistry(b backend, o *options) *Registry {
 	}
 }
 
-func validateStatus(status string) error {
-	switch status {
-	case sdk.StatusUp, sdk.StatusDraining, sdk.StatusDown:
-		return nil
-	default:
-		return fmt.Errorf("无效的实例状态 %q（仅支持 up/draining/down）", status)
-	}
-}
-
 // Register 保留实例 ID，相同服务和 ID 的后续调用更新既有注册。
 func (r *Registry) Register(ctx context.Context, i sdk.ServiceInstance) (sdk.ServiceInstance, error) {
 	if ctx == nil {
@@ -208,7 +199,7 @@ func (r *Registry) Register(ctx context.Context, i sdk.ServiceInstance) (sdk.Ser
 	if i.Status == "" {
 		i.Status = sdk.StatusUp
 	}
-	if err := validateStatus(i.Status); err != nil {
+	if err := sdk.ValidateStatus(i.Status); err != nil {
 		return sdk.ServiceInstance{}, err
 	}
 	host := i.Host
@@ -241,7 +232,7 @@ func (r *Registry) SetStatus(ctx context.Context, i sdk.ServiceInstance, status 
 	if status == "" {
 		return fmt.Errorf("实例状态不能为空")
 	}
-	if err := validateStatus(status); err != nil {
+	if err := sdk.ValidateStatus(status); err != nil {
 		return err
 	}
 	key := instanceKey{i.Name, i.ID}

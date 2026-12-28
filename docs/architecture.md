@@ -30,12 +30,16 @@ gateway/
 │   ├── server/                 # 网关 HTTP 服务器、热更新原子切换与优雅关闭
 │   ├── telemetry/ & trace/     # OTel Runtime 组装
 │   └── admin/                  # 运维台后端、认证限流、发布历史裁剪与前端构建产物
-└── sdk/                        # 独立 Go Module: github.com/goairix/gateway/sdk（供业务服务注册与发现）
+└── sdk/                        # 独立零依赖 Go Module: github.com/goairix/gateway/sdk（公共接口 + InstanceSet）
+    ├── etcd/                   # 独立子模块: github.com/goairix/gateway/sdk/etcd
+    ├── consul/                 # 独立子模块: github.com/goairix/gateway/sdk/consul
+    ├── nacos/                  # 独立子模块: github.com/goairix/gateway/sdk/nacos
+    └── k8s/                    # 独立子模块: github.com/goairix/gateway/sdk/k8s（EndpointSlice 只读发现）
 ```
 
 **SemVer 稳定承诺**：
 - 根模块内部实现均收口至 `internal/`，对外仅承诺 `discovery/` 公共接口与 `cmd/*` 命令行/配置协议稳定性。
-- `github.com/goairix/gateway/sdk` 拥有独立 `sdk/go.mod`，下游微服务引入 SDK 不会传递引入网关数据面或 Consul/Nacos/K8s 等无关依赖。
+- `github.com/goairix/gateway/sdk` 为零第三方依赖独立模块，四个后端分别作为独立子模块 `sdk/{etcd,consul,nacos,k8s}` 发布，业务方按需引入对应后端，不产生无关依赖传递。
 
 ---
 

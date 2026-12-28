@@ -108,11 +108,27 @@ func init() {
 
 ## 3. 微服务接入 `github.com/goairix/gateway/sdk`
 
+SDK 采用**零依赖核心模块 + 按后端拆分的独立子模块**设计，业务服务按所用注册中心按需引入：
+
 ```bash
+# 零依赖核心接口与负载均衡集合
 go get github.com/goairix/gateway/sdk@v1.0.0
+
+# 按需选择后端子模块（互不污染依赖）
+go get github.com/goairix/gateway/sdk/etcd@v1.0.0
+go get github.com/goairix/gateway/sdk/consul@v1.0.0
+go get github.com/goairix/gateway/sdk/nacos@v1.0.0
+go get github.com/goairix/gateway/sdk/k8s@v1.0.0
 ```
 
-### 3.1 服务注册、优雅排空与 TLS
+| 子模块 | 支持注册/注销/`SetStatus` | 支持实时发现 (`GetInstances`/`SubscribeInstances`) | 核心特性 |
+| --- | --- | --- | --- |
+| `sdk/etcd` | 是 | 是 | etcd v3 租约自动续期、`WithTLS`、外部变更同步、断线缓存保留 |
+| `sdk/consul` | 是 | 是 | Consul TTL 自动心跳、业务健康检查联动、Blocking Query + 断线缓存 |
+| `sdk/nacos` | 是 | 是 | 兼容 Nacos v2/v3 gRPC、`Enable` 优雅摘流、Subscribe 实时推送 |
+| `sdk/k8s` | 否（返回 `ErrRegistrationNotSupported`） | 是 | EndpointSlice Informer 实时监听（Pod 上下线由 kubelet `readinessProbe` 托管） |
+
+### 3.1 etcd 后端：服务注册、优雅排空与 TLS
 ```go
 package main
 
@@ -178,6 +194,30 @@ if err != nil {
 endpoint, err := set.SelectEndpoint(sdk.WeightedRoundRobin)
 ```
 > 断线行为：首次 `Subscribe` 成功后，即使 etcd 断联或重连失败，`GetInstances` 仍会继续返回本地缓存的 `*sdk.InstanceSet`，直至重连自动刷新。
+
+### 3.3 Consul / Nacos / Kubernetes 后端快速示例
+
+```go
+// Consul 后端（TTL 自动心跳 + draining 摘流 + Blocking Query 发现）
+consulReg, err := consul.NewRegistry(
+    "127.0.0.1:8500",
+    consul.WithTag("http"),
+    consul.WithTTL(15*time.Second),
+)
+
+// Nacos 后端（兼容 Nacos v2 / v3 gRPC）
+nacosReg, err := nacos.NewRegistry(
+    []string{"127.0.0.1:8848"},
+    nacos.WithGroupName("DEFAULT_GROUP"),
+    nacos.WithAuth("nacos", "secret"),
+)
+
+// Kubernetes 后端（只读 EndpointSlice 发现；Register/Deregister/SetStatus 返回 sdk.ErrRegistrationNotSupported）
+k8sReg, err := k8s.NewRegistry(
+    k8s.WithNamespace("prod"),
+    k8s.WithPortName("http"),
+)
+```
 
 ---
 

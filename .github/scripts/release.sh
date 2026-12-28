@@ -6,7 +6,13 @@ REPO_URL="${REPO_URL:-https://github.com/goairix/gateway}"
 MODULE_ROOT="github.com/goairix/gateway"
 
 resolve_module() {
-  if [[ "$TAG" == sdk/v* ]]; then
+  if [[ "$TAG" == sdk/*/v* ]]; then
+    local sub="${TAG%/v*}"
+    MODULE_DIR="${sub}"
+    MODULE_PATH="${MODULE_ROOT}/${sub}"
+    VERSION="${TAG#${sub}/}"
+    TAG_PREFIX="${sub}/v"
+  elif [[ "$TAG" == sdk/v* ]]; then
     MODULE_DIR="sdk"
     MODULE_PATH="${MODULE_ROOT}/sdk"
     VERSION="${TAG#sdk/}"
@@ -17,7 +23,7 @@ resolve_module() {
     VERSION="${TAG}"
     TAG_PREFIX="v"
   else
-    echo "Unsupported tag format: $TAG (expected v* or sdk/v*)" >&2
+    echo "Unsupported tag format: $TAG (expected v*, sdk/v*, or sdk/<backend>/v*)" >&2
     exit 1
   fi
 }

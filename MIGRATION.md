@@ -51,9 +51,14 @@
 
 ---
 
-## 4. `gateway/sdk` 升级说明
+## 4. `gateway/sdk` 升级与多后端子模块说明
 
-- 依赖升级：`go.etcd.io/etcd/client/v3` 升级至 `v3.7.5`。
-- 新增 `etcd.WithTLS(*tls.Config)` 选项，支持连接 HTTPS/mTLS etcd 集群。
-- 修复断线重连失败时覆盖已有 `InstanceSet` 缓存的问题，以及 `errOwnerLost` 后无法自动重注册的问题。
-- `Register` 与 `SetStatus` 新增状态合法性校验（仅允许 `up` / `draining` / `down`）。
+- **模块拆分（保持导入路径完全兼容）**：
+  - `github.com/goairix/gateway/sdk` 拆分为**零第三方依赖**核心模块（新增 `sdk.Subscriber`、`sdk.ValidateStatus`、`sdk.ErrRegistrationNotSupported`）。
+  - 原 `sdk/etcd` 升级为独立子模块 `github.com/goairix/gateway/sdk/etcd`（导入路径不变，升级请同时 `go get github.com/goairix/gateway/sdk/etcd@v1.0.0`）。
+  - 新增三个独立后端子模块：`github.com/goairix/gateway/sdk/consul`、`github.com/goairix/gateway/sdk/nacos`、`github.com/goairix/gateway/sdk/k8s`（只读 EndpointSlice 发现）。
+- **`sdk/etcd` 修复与增强**：
+  - 依赖升级：`go.etcd.io/etcd/client/v3` 升级至 `v3.7.5`。
+  - 新增 `etcd.WithTLS(*tls.Config)` 选项，支持连接 HTTPS/mTLS etcd 集群。
+  - 修复断线重连失败时覆盖已有 `InstanceSet` 缓存的问题，以及 `errOwnerLost` 后无法自动重注册的问题。
+  - `Register` 与 `SetStatus` 新增状态合法性校验（仅允许 `up` / `draining` / `down`）。
