@@ -183,95 +183,95 @@ type OAuth2Config struct {
 
 // RouteConfig 路由配置
 type RouteConfig struct {
-	Name               string                `mapstructure:"name"`
-	Prefix             string                `mapstructure:"prefix"`
-	Hosts              []string              `mapstructure:"hosts,omitempty"`   // 可选：域名匹配（支持精确域名或 *.example.com）
-	Methods            []string              `mapstructure:"methods,omitempty"` // 可选：允许的 HTTP 方法（为空表示全部方法）
-	StripPrefix        bool                  `mapstructure:"strip_prefix"`
-	Service            string                `mapstructure:"service"`
-	Type               string                `mapstructure:"type"`
-	Timeout            time.Duration         `mapstructure:"timeout"`
-	SlowStart          time.Duration         `mapstructure:"slow_start"` // 可选：新实例慢启动预热时长（如 60s）
-	Retry              RetryConfig           `mapstructure:"retry"`
-	CircuitBreaker     *CircuitBreakerConfig `mapstructure:"circuit_breaker,omitempty"`
-	Mirror             *MirrorConfig         `mapstructure:"mirror,omitempty"` // 可选：异步流量镜像（Shadowing）
-	LoadBalancer       string                `mapstructure:"load_balancer"`
-	Middleware         RouteMiddlewareConfig `mapstructure:"middleware"`
-	Canary             []CanaryRuleConfig    `mapstructure:"canary"`
-	WebSocket          *WebSocketConfig      `mapstructure:"websocket,omitempty"`
-	SSE                *SSEConfig            `mapstructure:"sse,omitempty"`
-	UpstreamTLS        *TLSConfig            `mapstructure:"upstream_tls,omitempty"`
-	MaxRequestBodySize *int64                `mapstructure:"max_request_body_size,omitempty"`
+	Name               string                `mapstructure:"name" yaml:"name"`
+	Prefix             string                `mapstructure:"prefix" yaml:"prefix"`
+	Hosts              []string              `mapstructure:"hosts,omitempty" yaml:"hosts,omitempty"`     // 可选：域名匹配（支持精确域名或 *.example.com）
+	Methods            []string              `mapstructure:"methods,omitempty" yaml:"methods,omitempty"` // 可选：允许的 HTTP 方法（为空表示全部方法）
+	StripPrefix        bool                  `mapstructure:"strip_prefix" yaml:"strip_prefix,omitempty"`
+	Service            string                `mapstructure:"service" yaml:"service"`
+	Type               string                `mapstructure:"type" yaml:"type,omitempty"`
+	Timeout            time.Duration         `mapstructure:"timeout" yaml:"timeout,omitempty"`
+	SlowStart          time.Duration         `mapstructure:"slow_start" yaml:"slow_start,omitempty"` // 可选：新实例慢启动预热时长（如 60s）
+	Retry              RetryConfig           `mapstructure:"retry" yaml:"retry,omitempty"`
+	CircuitBreaker     *CircuitBreakerConfig `mapstructure:"circuit_breaker,omitempty" yaml:"circuit_breaker,omitempty"`
+	Mirror             *MirrorConfig         `mapstructure:"mirror,omitempty" yaml:"mirror,omitempty"` // 可选：异步流量镜像（Shadowing）
+	LoadBalancer       string                `mapstructure:"load_balancer" yaml:"load_balancer,omitempty"`
+	Middleware         RouteMiddlewareConfig `mapstructure:"middleware" yaml:"middleware,omitempty"`
+	Canary             []CanaryRuleConfig    `mapstructure:"canary" yaml:"canary,omitempty"`
+	WebSocket          *WebSocketConfig      `mapstructure:"websocket,omitempty" yaml:"websocket,omitempty"`
+	SSE                *SSEConfig            `mapstructure:"sse,omitempty" yaml:"sse,omitempty"`
+	UpstreamTLS        *TLSConfig            `mapstructure:"upstream_tls,omitempty" yaml:"upstream_tls,omitempty"`
+	MaxRequestBodySize *int64                `mapstructure:"max_request_body_size,omitempty" yaml:"max_request_body_size,omitempty"`
 }
 
 // MirrorConfig 异步流量镜像配置（将部分线上流量异步复制给目标服务，静默丢弃响应，不阻塞主链路）
 type MirrorConfig struct {
-	Service       string        `mapstructure:"service"`
-	Ratio         float64       `mapstructure:"ratio"`          // 采样比例 (0, 1.0]
-	Timeout       time.Duration `mapstructure:"timeout"`        // 镜像请求独立超时，默认 3s
-	MaxConcurrent int           `mapstructure:"max_concurrent"` // 最大并发镜像请求数，默认 64
-	MaxBodySize   int64         `mapstructure:"max_body_size"`  // 镜像请求体复制上限，默认 1 MiB
+	Service       string        `mapstructure:"service" yaml:"service"`
+	Ratio         float64       `mapstructure:"ratio" yaml:"ratio"`                                // 采样比例 (0, 1.0]
+	Timeout       time.Duration `mapstructure:"timeout" yaml:"timeout,omitempty"`                  // 镜像请求独立超时，默认 3s
+	MaxConcurrent int           `mapstructure:"max_concurrent" yaml:"max_concurrent,omitempty"`    // 最大并发镜像请求数，默认 64
+	MaxBodySize   int64         `mapstructure:"max_body_size" yaml:"max_body_size,omitempty"`      // 镜像请求体复制上限，默认 1 MiB
 }
 
 // CircuitBreakerConfig 路由级熔断器配置
 type CircuitBreakerConfig struct {
-	Enabled   bool          `mapstructure:"enabled"`
-	Threshold int           `mapstructure:"threshold"` // 连续失败次数阈值，默认 5
-	Timeout   time.Duration `mapstructure:"timeout"`   // 熔断打开后等待半开的时长，默认 30s
+	Enabled   bool          `mapstructure:"enabled" yaml:"enabled"`
+	Threshold int           `mapstructure:"threshold" yaml:"threshold,omitempty"` // 连续失败次数阈值，默认 5
+	Timeout   time.Duration `mapstructure:"timeout" yaml:"timeout,omitempty"`     // 熔断打开后等待半开的时长，默认 30s
 }
 
 // RetryConfig 重试配置
 type RetryConfig struct {
-	Count      int      `mapstructure:"count"`
-	Conditions []string `mapstructure:"conditions"`
+	Count      int      `mapstructure:"count" yaml:"count,omitempty"`
+	Conditions []string `mapstructure:"conditions" yaml:"conditions,omitempty"`
 }
 
 // RouteMiddlewareConfig 路由中间件配置
 type RouteMiddlewareConfig struct {
-	Auth        *RouteAuthConfig        `mapstructure:"auth,omitempty"`
-	RateLimit   *RouteRateLimitConfig   `mapstructure:"rate_limit,omitempty"`
-	Concurrency *RouteConcurrencyConfig `mapstructure:"concurrency,omitempty"` // 路由级最大并发舱壁（Bulkhead）
-	RequestSign *RouteRequestSignConfig `mapstructure:"request_sign,omitempty"`
-	IPFilter    *IPFilterConfig         `mapstructure:"ip_filter,omitempty"`
-	Rewrite     *RouteRewriteConfig     `mapstructure:"rewrite,omitempty"`
-	Compression *RouteCompressionConfig `mapstructure:"compression,omitempty"` // 响应 Gzip 压缩
-	Cache       *RouteCacheConfig       `mapstructure:"cache,omitempty"`       // 热点 GET 响应缓存
+	Auth        *RouteAuthConfig        `mapstructure:"auth,omitempty" yaml:"auth,omitempty"`
+	RateLimit   *RouteRateLimitConfig   `mapstructure:"rate_limit,omitempty" yaml:"rate_limit,omitempty"`
+	Concurrency *RouteConcurrencyConfig `mapstructure:"concurrency,omitempty" yaml:"concurrency,omitempty"` // 路由级最大并发舱壁（Bulkhead）
+	RequestSign *RouteRequestSignConfig `mapstructure:"request_sign,omitempty" yaml:"request_sign,omitempty"`
+	IPFilter    *IPFilterConfig         `mapstructure:"ip_filter,omitempty" yaml:"ip_filter,omitempty"`
+	Rewrite     *RouteRewriteConfig     `mapstructure:"rewrite,omitempty" yaml:"rewrite,omitempty"`
+	Compression *RouteCompressionConfig `mapstructure:"compression,omitempty" yaml:"compression,omitempty"` // 响应 Gzip 压缩
+	Cache       *RouteCacheConfig       `mapstructure:"cache,omitempty" yaml:"cache,omitempty"`             // 热点 GET 响应缓存
 }
 
 // RouteConcurrencyConfig 路由级并发限制（舱壁隔离）
 type RouteConcurrencyConfig struct {
-	Enabled       bool `mapstructure:"enabled"`
-	MaxConcurrent int  `mapstructure:"max_concurrent"`
+	Enabled       bool `mapstructure:"enabled" yaml:"enabled"`
+	MaxConcurrent int  `mapstructure:"max_concurrent" yaml:"max_concurrent"`
 }
 
 // RouteCompressionConfig 响应 Gzip 压缩配置
 type RouteCompressionConfig struct {
-	Enabled   bool `mapstructure:"enabled"`
-	MinLength int  `mapstructure:"min_length"` // 最小压缩字节数，默认 1024
-	Level     int  `mapstructure:"level"`      // Gzip 压缩级别 (-1..9)，默认 -1
+	Enabled   bool `mapstructure:"enabled" yaml:"enabled"`
+	MinLength int  `mapstructure:"min_length" yaml:"min_length,omitempty"` // 最小压缩字节数，默认 1024
+	Level     int  `mapstructure:"level" yaml:"level,omitempty"`           // Gzip 压缩级别 (-1..9)，默认 -1
 }
 
 // RouteCacheConfig 热点 GET 响应缓存配置
 type RouteCacheConfig struct {
-	Enabled     bool          `mapstructure:"enabled"`
-	TTL         time.Duration `mapstructure:"ttl"`           // 缓存有效期，默认 30s
-	MaxEntries  int           `mapstructure:"max_entries"`   // 最大缓存条目数，默认 1000
-	MaxBodySize int64         `mapstructure:"max_body_size"` // 单响应最大缓存字节数，默认 256 KiB
-	VaryHeaders []string      `mapstructure:"vary_headers"`  // 额外纳入缓存键的请求头
+	Enabled     bool          `mapstructure:"enabled" yaml:"enabled"`
+	TTL         time.Duration `mapstructure:"ttl" yaml:"ttl,omitempty"`                     // 缓存有效期，默认 30s
+	MaxEntries  int           `mapstructure:"max_entries" yaml:"max_entries,omitempty"`     // 最大缓存条目数，默认 1000
+	MaxBodySize int64         `mapstructure:"max_body_size" yaml:"max_body_size,omitempty"` // 单响应最大缓存字节数，默认 256 KiB
+	VaryHeaders []string      `mapstructure:"vary_headers" yaml:"vary_headers,omitempty"`   // 额外纳入缓存键的请求头
 }
 
 // RouteAuthConfig 路由认证中间件配置
 type RouteAuthConfig struct {
-	Scheme   string           `mapstructure:"scheme"`
-	Optional bool             `mapstructure:"optional"` // 已废弃，保留做向后兼容；优先使用 Mode
-	Mode     string           `mapstructure:"mode"`     // 鉴权模式: required / optional / none，默认 required
-	Rules    []AuthRuleConfig `mapstructure:"rules"`    // 子路径鉴权规则覆盖
+	Scheme   string           `mapstructure:"scheme" yaml:"scheme,omitempty"`
+	Optional bool             `mapstructure:"optional" yaml:"optional,omitempty"` // 已废弃，保留做向后兼容；优先使用 Mode
+	Mode     string           `mapstructure:"mode" yaml:"mode,omitempty"`         // 鉴权模式: required / optional / none，默认 required
+	Rules    []AuthRuleConfig `mapstructure:"rules" yaml:"rules,omitempty"`       // 子路径鉴权规则覆盖
 }
 
 // AuthRuleConfig 子路径鉴权规则
 type AuthRuleConfig struct {
-	Path string `mapstructure:"path"` // 相对于路由 prefix 的子路径，支持精确匹配和通配符（如 /public/*）
-	Mode string `mapstructure:"mode"` // 鉴权模式: required / optional / none
+	Path string `mapstructure:"path" yaml:"path"` // 相对于路由 prefix 的子路径，支持精确匹配和通配符（如 /public/*）
+	Mode string `mapstructure:"mode" yaml:"mode"` // 鉴权模式: required / optional / none
 }
 
 // ResolveMode 根据请求路径解析生效的鉴权模式
@@ -334,49 +334,49 @@ func normalizeMode(mode string) string {
 
 // RouteRateLimitConfig 路由限流中间件配置
 type RouteRateLimitConfig struct {
-	Enabled bool   `mapstructure:"enabled"`
-	QPS     int    `mapstructure:"qps"`
-	KeyBy   string `mapstructure:"key_by"`   // 限流维度: ip（默认）/ header / claim
-	KeyName string `mapstructure:"key_name"` // key_by=header/claim 时的请求头名称（如 X-Tenant-Id / X-User-Id）
+	Enabled bool   `mapstructure:"enabled" yaml:"enabled"`
+	QPS     int    `mapstructure:"qps" yaml:"qps"`
+	KeyBy   string `mapstructure:"key_by" yaml:"key_by,omitempty"`     // 限流维度: ip（默认）/ header / claim
+	KeyName string `mapstructure:"key_name" yaml:"key_name,omitempty"` // key_by=header/claim 时的请求头名称（如 X-Tenant-Id / X-User-Id）
 }
 
 // RouteRequestSignConfig 路由请求签名中间件配置
 type RouteRequestSignConfig struct {
-	Enabled bool `mapstructure:"enabled"`
+	Enabled bool `mapstructure:"enabled" yaml:"enabled"`
 }
 
 // RouteRewriteConfig 路由重写中间件配置
 type RouteRewriteConfig struct {
-	PathRegex             string            `mapstructure:"path_regex"`              // 可选：请求路径正则匹配表达式
-	PathReplacement       string            `mapstructure:"path_replacement"`        // 可选：路径替换模板（支持 $1, $2）
-	AddHeaders            map[string]string `mapstructure:"add_headers"`             // 需要注入到请求的请求头
-	RemoveHeaders         []string          `mapstructure:"remove_headers"`          // 需要从请求中移除的请求头
-	AddResponseHeaders    map[string]string `mapstructure:"add_response_headers"`    // 需要注入到响应的响应头
-	RemoveResponseHeaders []string          `mapstructure:"remove_response_headers"` // 需要从响应中移除的响应头
+	PathRegex             string            `mapstructure:"path_regex" yaml:"path_regex,omitempty"`                           // 可选：请求路径正则匹配表达式
+	PathReplacement       string            `mapstructure:"path_replacement" yaml:"path_replacement,omitempty"`               // 可选：路径替换模板（支持 $1, $2）
+	AddHeaders            map[string]string `mapstructure:"add_headers" yaml:"add_headers,omitempty"`                         // 需要注入到请求的请求头
+	RemoveHeaders         []string          `mapstructure:"remove_headers" yaml:"remove_headers,omitempty"`                   // 需要从请求中移除的请求头
+	AddResponseHeaders    map[string]string `mapstructure:"add_response_headers" yaml:"add_response_headers,omitempty"`       // 需要注入到响应的响应头
+	RemoveResponseHeaders []string          `mapstructure:"remove_response_headers" yaml:"remove_response_headers,omitempty"` // 需要从响应中移除的响应头
 }
 
 // CanaryRuleConfig 灰度发布规则配置
 type CanaryRuleConfig struct {
-	Weight  int          `mapstructure:"weight"`
-	Service string       `mapstructure:"service"`
-	Match   *CanaryMatch `mapstructure:"match,omitempty"`
+	Weight  int          `mapstructure:"weight" yaml:"weight,omitempty"`
+	Service string       `mapstructure:"service" yaml:"service"`
+	Match   *CanaryMatch `mapstructure:"match,omitempty" yaml:"match,omitempty"`
 }
 
 // CanaryMatch 灰度匹配条件
 type CanaryMatch struct {
-	Headers map[string]string `mapstructure:"headers"`
+	Headers map[string]string `mapstructure:"headers" yaml:"headers,omitempty"`
 }
 
 // WebSocketConfig WebSocket协议配置
 type WebSocketConfig struct {
-	Heartbeat      time.Duration `mapstructure:"heartbeat"`
-	MaxConnections int           `mapstructure:"max_connections"`
+	Heartbeat      time.Duration `mapstructure:"heartbeat" yaml:"heartbeat,omitempty"`
+	MaxConnections int           `mapstructure:"max_connections" yaml:"max_connections,omitempty"`
 }
 
 // SSEConfig Server-Sent Events配置
 type SSEConfig struct {
-	Retry     int           `mapstructure:"retry"`
-	Keepalive time.Duration `mapstructure:"keepalive"`
+	Retry     int           `mapstructure:"retry" yaml:"retry,omitempty"`
+	Keepalive time.Duration `mapstructure:"keepalive" yaml:"keepalive,omitempty"`
 }
 
 // DiscoveryConfig 服务发现配置

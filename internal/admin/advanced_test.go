@@ -93,6 +93,14 @@ routes:
 	if strings.Contains(text, "top-secret-must-not-be-exported") {
 		t.Fatalf("exported YAML leaked auth secret:\n%s", text)
 	}
+	// Round-trip: exported YAML must re-import cleanly with zero diff
+	roundTrip, err := store.PreviewImportYAML(context.Background(), exported)
+	if err != nil {
+		t.Fatalf("round-trip PreviewImportYAML error: %v", err)
+	}
+	if !roundTrip.Valid || len(roundTrip.AddedRoutes) != 0 || len(roundTrip.RemovedRoutes) != 0 || len(roundTrip.ModifiedRoutes) != 0 {
+		t.Fatalf("exported YAML did not round-trip cleanly: %+v\nYAML:\n%s", roundTrip, text)
+	}
 
 	// 2. Preview valid import with 1 added, 1 modified, 1 removed route
 	incoming := `routes:
