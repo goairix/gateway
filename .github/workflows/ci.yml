@@ -51,7 +51,9 @@ jobs:
       - name: Dependency hygiene check (root)
         if: ${{ matrix.module == '.' }}
         run: |
-          ! grep -E 'file-rotatelogs|github\.com/pkg/errors|otelzap' go.mod
+          # 禁止根模块直接依赖已移除的日志/错误库（忽略 etcd/nacos 第三方 SDK 带来的 indirect 依赖）
+          ! grep -E 'file-rotatelogs|otelzap' go.mod
+          ! grep -E 'go\.uber\.org/zap|github\.com/pkg/errors' go.mod | grep -v '// indirect'
 
       - name: Dependency hygiene check (sdk root zero-dep)
         if: ${{ matrix.module == 'sdk' }}
@@ -79,3 +81,9 @@ jobs:
           npm ci
           npm test
           npm run build
+
+      - name: Verify embedded admin SPA dist is up to date
+        working-directory: .
+        run: |
+          git diff --exit-code internal/admin/web/dist
+          test -z "$(git status --porcelain internal/admin/web/dist)"

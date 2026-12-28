@@ -29,7 +29,7 @@ Docker Compose 通过 `-nodes=gateway=http://gateway:9101` 查询单个网关。
 
 ### 配置导出与导入差异预览
 
-- **导出 YAML（`GET /api/config/export`）**：在「路由管理」点击「导出 YAML」可一键下载脱敏后的 `routes` 与 `service_controls` 配置（不包含任何全局密钥或认证凭据），便于跨环境迁移与备份。
+- **导出 YAML（`POST /api/config/export`）**：在「路由管理」点击「导出 YAML」可一键下载脱敏后的 `routes` 与 `service_controls` 配置（不包含全局凭据、rewrite 注入头、auth 子路径豁免、TLS 密钥路径与 IP 名单），便于跨环境迁移与备份。
 - **导入校验与差异预览（`POST /api/config/import/preview`）**：点击「导入 YAML 预览」上传或粘贴待导入 YAML，管理端将继承当前环境的认证方案与策略规则做完整合法性校验，并展示相对当前配置的新增、修改、删除路由及服务控制差异。
 
 ### 实例级熔断器实时状态

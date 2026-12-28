@@ -32,7 +32,11 @@ cmd_resolve() {
   resolve_module
   local notes_file="${RUNNER_TEMP:-/tmp}/release-notes.md"
   local prev_tag
-  prev_tag="$(git tag --list "${TAG_PREFIX}*" --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
+  # 按版本号降序找到紧邻 TAG 之前的上一个版本，确保历史 tag 重跑 release notes 时区间准确。
+  prev_tag="$(git tag --list "${TAG_PREFIX}*" --sort=-v:refname | awk -v cur="$TAG" 'found { print; exit } $0 == cur { found = 1 }' || true)"
+  if [[ -z "$prev_tag" ]]; then
+    prev_tag="$(git tag --list "${TAG_PREFIX}*" --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
+  fi
 
   {
     echo "## ${MODULE_PATH} ${VERSION}"
