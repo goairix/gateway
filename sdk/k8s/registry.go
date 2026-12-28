@@ -102,14 +102,16 @@ type Registry struct {
 	portName  string
 	informer  cache.SharedIndexInformer
 
-	mu       sync.RWMutex
-	sets     map[string]*setEntry
-	latest   map[string][]sdk.ServiceInstance
-	closed   bool
-	synced   atomic.Bool
-	stopCh   chan struct{}
-	done     chan struct{}
-	stopOnce sync.Once
+	mu          sync.RWMutex
+	sets        map[string]*setEntry
+	latest      map[string][]sdk.ServiceInstance
+	closed      bool
+	synced      atomic.Bool
+	stopCh      chan struct{}
+	done        chan struct{}
+	rebuildCh   chan struct{}
+	rebuildDone chan struct{}
+	stopOnce    sync.Once
 }
 
 // NewRegistry 创建 Kubernetes EndpointSlice 服务发现客户端。
@@ -168,21 +170,36 @@ func NewWithClient(client kubernetes.Interface, opts ...Option) (*Registry, erro
 		namespace: o.namespace,
 		portName:  o.portName,
 		informer:  informer,
-		sets:      make(map[string]*setEntry),
-		latest:    make(map[string][]sdk.ServiceInstance),
-		stopCh:    make(chan struct{}),
-		done:      make(chan struct{}),
+		sets:        make(map[string]*setEntry),
+		latest:      make(map[string][]sdk.ServiceInstance),
+		stopCh:      make(chan struct{}),
+		done:        make(chan struct{}),
+		rebuildCh:   make(chan struct{}, 1),
+		rebuildDone: make(chan struct{}),
 	}
 
-	onEvent := func() {
-		if r.synced.Load() {
-			r.rebuild()
+	signalRebuild := func() {
+		if !r.synced.Load() {
+			return
+		}
+		select {
+		case r.rebuildCh <- struct{}{}:
+		default:
 		}
 	}
 	_, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    func(any) { onEvent() },
-		UpdateFunc: func(any, any) { onEvent() },
-		DeleteFunc: func(any) { onEvent() },
+		AddFunc: func(any) { signalRebuild() },
+		UpdateFunc: func(oldObj, newObj any) {
+			if oldSlice, ok1 := oldObj.(*discoveryv1.EndpointSlice); ok1 {
+				if newSlice, ok2 := newObj.(*discoveryv1.EndpointSlice); ok2 &&
+					oldSlice != nil && newSlice != nil &&
+					oldSlice.ResourceVersion != "" && oldSlice.ResourceVersion == newSlice.ResourceVersion {
+					return
+				}
+			}
+			signalRebuild()
+		},
+		DeleteFunc: func(any) { signalRebuild() },
 	})
 	if err != nil {
 		return nil, fmt.Errorf("注册 EndpointSlice 事件处理器失败: %w", err)
@@ -191,6 +208,18 @@ func NewWithClient(client kubernetes.Interface, opts ...Option) (*Registry, erro
 	go func() {
 		defer close(r.done)
 		informer.Run(r.stopCh)
+	}()
+
+	go func() {
+		defer close(r.rebuildDone)
+		for {
+			select {
+			case <-r.stopCh:
+				return
+			case <-r.rebuildCh:
+				r.rebuild()
+			}
+		}
 	}()
 
 	syncCtx, cancel := context.WithTimeout(context.Background(), o.timeout)
@@ -386,7 +415,7 @@ func parseAnnotationInt(ann map[string]string, key string, fallback int) int {
 	return fallback
 }
 
-// Close 停止 Informer 并释放资源。
+// Close 停止 Informer 与合并重建协程并释放资源。
 func (r *Registry) Close() error {
 	r.stopOnce.Do(func() {
 		r.mu.Lock()
@@ -394,6 +423,7 @@ func (r *Registry) Close() error {
 		r.mu.Unlock()
 		close(r.stopCh)
 		<-r.done
+		<-r.rebuildDone
 	})
 	return nil
 }

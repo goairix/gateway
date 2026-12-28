@@ -238,6 +238,9 @@ func (d *Discovery) syncServices() error {
 	d.subMu.Unlock()
 
 	for _, name := range names {
+		if err := d.ctx.Err(); err != nil {
+			return err
+		}
 		instances, err := d.client.SelectAllInstances(vo.SelectAllInstancesParam{
 			ServiceName: name,
 			GroupName:   d.groupName,
@@ -262,6 +265,9 @@ func (d *Discovery) listServices() ([]string, error) {
 	const pageSize = 100
 	var all []string
 	for page := uint32(1); ; page++ {
+		if err := d.ctx.Err(); err != nil {
+			return nil, err
+		}
 		res, err := d.client.GetAllServicesInfo(vo.GetAllServiceInfoParam{
 			GroupName: d.groupName,
 			PageNo:    page,

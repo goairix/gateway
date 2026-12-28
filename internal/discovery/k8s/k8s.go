@@ -13,6 +13,7 @@ import (
 	"github.com/goairix/gateway/internal/discovery"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sdiscovery "k8s.io/client-go/discovery"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -46,10 +47,12 @@ type Discovery struct {
 	informer  cache.SharedIndexInformer
 	cache     *discovery.Cache
 
-	stopCh chan struct{}
-	done   chan struct{}
-	synced atomic.Bool
-	stopMu sync.Once
+	stopCh      chan struct{}
+	done        chan struct{}
+	rebuildCh   chan struct{}
+	rebuildDone chan struct{}
+	synced      atomic.Bool
+	stopMu      sync.Once
 }
 
 // New 创建 Kubernetes EndpointSlice 服务发现并等待初始缓存同步完成。
@@ -107,25 +110,41 @@ func NewWithClient(client kubernetes.Interface, cfg *Config) (*Discovery, error)
 	informer := factory.Discovery().V1().EndpointSlices().Informer()
 
 	d := &Discovery{
-		client:    client,
-		namespace: cfg.Namespace,
-		portName:  cfg.PortName,
-		informer:  informer,
-		cache:     discovery.NewCache("k8s"),
-		stopCh:    make(chan struct{}),
-		done:      make(chan struct{}),
+		client:      client,
+		namespace:   cfg.Namespace,
+		portName:    cfg.PortName,
+		informer:    informer,
+		cache:       discovery.NewCache("k8s"),
+		stopCh:      make(chan struct{}),
+		done:        make(chan struct{}),
+		rebuildCh:   make(chan struct{}, 1),
+		rebuildDone: make(chan struct{}),
 	}
 
-	onEvent := func() {
-		// 初始同步完成前跳过事件回调，避免 N 个初始 EndpointSlice 触发 O(N²) 全量重建。
-		if d.synced.Load() {
-			d.rebuild()
+	signalRebuild := func() {
+		// 初始同步完成前跳过；同步完成后通过 1-buffer 通道合并突发事件，避免阻塞 Informer 事件协程。
+		if !d.synced.Load() {
+			return
+		}
+		select {
+		case d.rebuildCh <- struct{}{}:
+		default:
 		}
 	}
 	_, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    func(any) { onEvent() },
-		UpdateFunc: func(any, any) { onEvent() },
-		DeleteFunc: func(any) { onEvent() },
+		AddFunc: func(any) { signalRebuild() },
+		UpdateFunc: func(oldObj, newObj any) {
+			// 过滤 Resync 带来的无变更空更新，消除周期性全集群 O(N) 重建。
+			if oldSlice, ok1 := oldObj.(*discoveryv1.EndpointSlice); ok1 {
+				if newSlice, ok2 := newObj.(*discoveryv1.EndpointSlice); ok2 &&
+					oldSlice != nil && newSlice != nil &&
+					oldSlice.ResourceVersion != "" && oldSlice.ResourceVersion == newSlice.ResourceVersion {
+					return
+				}
+			}
+			signalRebuild()
+		},
+		DeleteFunc: func(any) { signalRebuild() },
 	})
 	if err != nil {
 		return nil, fmt.Errorf("注册 EndpointSlice 事件处理器失败: %w", err)
@@ -134,6 +153,18 @@ func NewWithClient(client kubernetes.Interface, cfg *Config) (*Discovery, error)
 	go func() {
 		defer close(d.done)
 		informer.Run(d.stopCh)
+	}()
+
+	go func() {
+		defer close(d.rebuildDone)
+		for {
+			select {
+			case <-d.stopCh:
+				return
+			case <-d.rebuildCh:
+				d.rebuild()
+			}
+		}
 	}()
 
 	syncCtx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -286,16 +317,21 @@ func (d *Discovery) Inventory() discovery.Inventory {
 	return d.cache.Inventory()
 }
 
-// Ping 检查 Kubernetes API Server 连通性。
-func (d *Discovery) Ping(_ context.Context) error {
+// Ping 检查 Kubernetes API Server 连通性（受 ctx 与 3s 超时约束，避免 API 挂起导致探针协程泄漏）。
+func (d *Discovery) Ping(ctx context.Context) error {
 	if d.client == nil {
 		return errors.New("kubernetes client not initialized")
 	}
-	_, err := d.client.Discovery().ServerVersion()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_, err := k8sdiscovery.ToServerVersionInterfaceWithContext(d.client.Discovery()).ServerVersionWithContext(pingCtx)
 	return err
 }
 
-// Stop 停止 EndpointSlice Informer 并等待退出。
+// Stop 停止 EndpointSlice Informer 与合并重建协程并等待退出。
 func (d *Discovery) Stop() error {
 	d.stopMu.Do(func() {
 		if d.stopCh != nil {
@@ -303,6 +339,9 @@ func (d *Discovery) Stop() error {
 		}
 		if d.done != nil {
 			<-d.done
+		}
+		if d.rebuildDone != nil {
+			<-d.rebuildDone
 		}
 	})
 	return nil

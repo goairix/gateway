@@ -342,26 +342,28 @@ func (r *Registry) Register(ctx context.Context, i sdk.ServiceInstance) (sdk.Ser
 		desired:     i.Status,
 		lastEnabled: i.Status == sdk.StatusUp,
 	}
-	if r.opts.healthChecker != nil {
-		probeCtx, probeCancel := context.WithCancel(r.ctx)
-		entry.cancel = probeCancel
-		entry.done = make(chan struct{})
-		r.wg.Add(1)
-		go r.healthLoop(probeCtx, entry)
-	}
 
+	// 先在 r.mu 保护下检查 !r.closed 并执行 r.wg.Add(1)，再启动 healthLoop，彻底消除与 Close() 中 r.wg.Wait() 的竞态。
+	var probeCtx context.Context
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		if entry.cancel != nil {
-			entry.cancel()
-			<-entry.done
-		}
 		_, _ = r.client.DeregisterInstance(r.buildDeregisterParam(i))
 		return sdk.ServiceInstance{}, context.Canceled
 	}
+	if r.opts.healthChecker != nil {
+		var probeCancel context.CancelFunc
+		probeCtx, probeCancel = context.WithCancel(r.ctx)
+		entry.cancel = probeCancel
+		entry.done = make(chan struct{})
+		r.wg.Add(1)
+	}
 	r.instances[key] = entry
 	r.mu.Unlock()
+
+	if probeCtx != nil {
+		go r.healthLoop(probeCtx, entry)
+	}
 	return cloneInstance(i), nil
 }
 
@@ -487,7 +489,27 @@ func (r *Registry) acquireWatch(ctx context.Context, serviceName string, pin boo
 	}
 	r.mu.Unlock()
 
-	// 拉取初始全量实例并注册 Subscribe 推送回调。
+	// 先通过 watchMu 串行化冷服务的 SelectAllInstances 与 Subscribe，消除并发惊群及与 Unsubscribe 的竞态。
+	r.watchMu.Lock()
+	defer r.watchMu.Unlock()
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, nil, context.Canceled
+	}
+	if existing := r.watches[serviceName]; existing != nil {
+		if pin {
+			existing.pinned = true
+			r.mu.Unlock()
+			return existing.set, nil, nil
+		}
+		existing.subscribers++
+		r.mu.Unlock()
+		return existing.set, r.makeRelease(serviceName, existing), nil
+	}
+	r.mu.Unlock()
+
 	initial, err := r.client.SelectAllInstances(vo.SelectAllInstancesParam{
 		ServiceName: serviceName,
 		GroupName:   r.opts.groupName,
@@ -510,26 +532,6 @@ func (r *Registry) acquireWatch(ctx context.Context, serviceName string, pin boo
 			set.Update(convertNacosInstances(serviceName, services))
 		},
 	}
-
-	r.watchMu.Lock()
-	defer r.watchMu.Unlock()
-
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return nil, nil, context.Canceled
-	}
-	if existing := r.watches[serviceName]; existing != nil {
-		if pin {
-			existing.pinned = true
-			r.mu.Unlock()
-			return existing.set, nil, nil
-		}
-		existing.subscribers++
-		r.mu.Unlock()
-		return existing.set, r.makeRelease(serviceName, existing), nil
-	}
-	r.mu.Unlock()
 
 	// 先完成 Subscribe 再发布到 r.watches，避免并发订阅者在 Subscribe 前收到未就绪或失败的 watch。
 	if err := r.client.Subscribe(param); err != nil {
@@ -562,6 +564,10 @@ func (r *Registry) acquireWatch(ctx context.Context, serviceName string, pin boo
 
 func (r *Registry) makeRelease(serviceName string, w *serviceWatch) func() {
 	return sync.OnceFunc(func() {
+		// 保持与 acquireWatch 相同的锁序（watchMu -> mu），确保 delete + Unsubscribe 与并发 Subscribe 严格串行。
+		r.watchMu.Lock()
+		defer r.watchMu.Unlock()
+
 		r.mu.Lock()
 		w.subscribers--
 		shouldUnsub := w.subscribers == 0 && !w.pinned && r.watches[serviceName] == w

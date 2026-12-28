@@ -94,21 +94,23 @@ func New(cfg *Config) (*Discovery, error) {
 		return nil, fmt.Errorf("构建 consul TLS 配置失败: %w", err)
 	}
 	var ownedTransport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		ownedTransport = base.Clone()
+	} else {
+		ownedTransport = &http.Transport{}
+	}
 	if tlsCfg != nil {
-		if base, ok := http.DefaultTransport.(*http.Transport); ok {
-			ownedTransport = base.Clone()
-		} else {
-			ownedTransport = &http.Transport{}
-		}
 		ownedTransport.TLSClientConfig = tlsCfg
-		apiCfg.Transport = ownedTransport
+	}
+	apiCfg.Transport = ownedTransport
+	apiCfg.HttpClient = &http.Client{
+		Transport: ownedTransport,
+		Timeout:   max(waitTime+timeout, 15*time.Second),
 	}
 
 	client, err := consulapi.NewClient(apiCfg)
 	if err != nil {
-		if ownedTransport != nil {
-			ownedTransport.CloseIdleConnections()
-		}
+		ownedTransport.CloseIdleConnections()
 		return nil, fmt.Errorf("初始化 consul 客户端失败: %w", err)
 	}
 
@@ -179,17 +181,19 @@ func (d *Discovery) syncOnce(ctx context.Context, waitIndex uint64) (uint64, err
 	serviceNames := d.cfg.Services
 	var nextIndex uint64
 	if len(serviceNames) == 0 {
-		// 将 Catalog 阻塞等待上限约束在 refreshInterval 内，避免健康检查变更因 Catalog 索引不推进而出现长盲区。
+		// 将 Catalog 阻塞等待上限约束在 refreshInterval 内，并绑定超时上下文，避免半开 TCP 导致 watchLoop 无限挂死。
 		pollWait := min(d.waitTime, d.refreshInterval)
 		if pollWait <= 0 {
 			pollWait = 5 * time.Second
 		}
+		catCtx, catCancel := context.WithTimeout(ctx, pollWait+d.timeout)
 		q := &consulapi.QueryOptions{
 			WaitIndex: waitIndex,
 			WaitTime:  pollWait,
 		}
-		q = q.WithContext(ctx)
+		q = q.WithContext(catCtx)
 		catalog, meta, err := d.client.Catalog().Services(q)
+		catCancel()
 		if err != nil {
 			return waitIndex, err
 		}
@@ -208,23 +212,54 @@ func (d *Discovery) syncOnce(ctx context.Context, waitIndex uint64) (uint64, err
 		}
 	}
 
+	// 有界并发池拉取各服务健康实例，消除大规模服务目录的串行 N+1 延迟。
+	const maxHealthConcurrency = 8
 	grouped := make(map[string][]discovery.ServiceInstance, len(serviceNames))
+	var (
+		mu       sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+		sem      = make(chan struct{}, maxHealthConcurrency)
+	)
 	for _, name := range serviceNames {
-		reqCtx, cancel := context.WithTimeout(ctx, d.timeout)
-		q := (&consulapi.QueryOptions{}).WithContext(reqCtx)
-		entries, _, err := d.client.Health().Service(name, d.cfg.Tag, false, q)
-		cancel()
-		if err != nil {
-			return waitIndex, fmt.Errorf("查询 consul 服务 %q 失败: %w", name, err)
+		if ctx.Err() != nil {
+			break
 		}
-		instances := make([]discovery.ServiceInstance, 0, len(entries))
-		for _, entry := range entries {
-			inst, ok := convertServiceEntry(name, entry, d.passingOnly)
-			if ok {
-				instances = append(instances, inst)
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(svcName string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			reqCtx, cancel := context.WithTimeout(ctx, d.timeout)
+			q := (&consulapi.QueryOptions{}).WithContext(reqCtx)
+			entries, _, err := d.client.Health().Service(svcName, d.cfg.Tag, false, q)
+			cancel()
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("查询 consul 服务 %q 失败: %w", svcName, err)
+				}
+				mu.Unlock()
+				return
 			}
-		}
-		grouped[name] = instances
+			instances := make([]discovery.ServiceInstance, 0, len(entries))
+			for _, entry := range entries {
+				inst, ok := convertServiceEntry(svcName, entry, d.passingOnly)
+				if ok {
+					instances = append(instances, inst)
+				}
+			}
+			mu.Lock()
+			grouped[svcName] = instances
+			mu.Unlock()
+		}(name)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return waitIndex, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return waitIndex, err
 	}
 
 	d.cache.Replace(grouped, true)
