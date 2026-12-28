@@ -41,7 +41,13 @@ func fail(w http.ResponseWriter, status int, message string) {
 }
 
 func (c Console) Handler() http.Handler {
-	c.cache = &stateCache{}
+	h, _ := c.HandlerWithClose()
+	return h
+}
+
+// HandlerWithClose 构建管理端 HTTP Handler 并返回优雅停机清理函数（用于取消状态刷新与排空在途 Webhook）。
+func (c Console) HandlerWithClose() (http.Handler, func(context.Context)) {
+	c.cache = newStateCache()
 	c.webhook = newWebhookNotifier(c.WebhookURL)
 	mux := http.NewServeMux()
 	dist, err := fs.Sub(frontend, "web/dist")
@@ -56,7 +62,8 @@ func (c Console) Handler() http.Handler {
 	mux.HandleFunc("POST /api/logout", c.logout)
 	mux.HandleFunc("GET /api/session", c.require(c.session))
 	mux.HandleFunc("GET /api/state", c.require(c.state))
-	mux.HandleFunc("GET /api/config/export", c.require(c.exportConfig))
+	// 使用 POST 导出以纳入 http.NewCrossOriginProtection 跨站防护。
+	mux.HandleFunc("POST /api/config/export", c.require(c.exportConfig))
 	mux.HandleFunc("POST /api/config/import/preview", c.require(c.previewImport))
 	mux.HandleFunc("GET /api/cases", c.require(c.listCases))
 	mux.HandleFunc("POST /api/cases/run", c.require(c.runCases))
@@ -67,7 +74,7 @@ func (c Console) Handler() http.Handler {
 		mux.HandleFunc("POST /api/"+action, c.require(func(w http.ResponseWriter, r *http.Request) { c.change(w, r, action) }))
 	}
 	protected := http.NewCrossOriginProtection().Handler(mux)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
@@ -75,6 +82,11 @@ func (c Console) Handler() http.Handler {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'")
 		protected.ServeHTTP(w, r)
 	})
+	closeFn := func(ctx context.Context) {
+		c.cache.close(ctx)
+		c.webhook.Close(ctx)
+	}
+	return handler, closeFn
 }
 
 func (c Console) state(w http.ResponseWriter, r *http.Request) {

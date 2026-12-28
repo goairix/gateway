@@ -59,7 +59,16 @@ func NewNodeSource(entries, dnsAddress string) (func(context.Context) ([]Node, e
 	if entries != "" {
 		return nil, errors.New("-nodes 与 -nodes-dns 只能设置一个")
 	}
-	host, port, err := net.SplitHostPort(dnsAddress)
+	scheme := "http"
+	target := dnsAddress
+	if s, rest, ok := strings.Cut(dnsAddress, "://"); ok {
+		if s != "http" && s != "https" {
+			return nil, errors.New("-nodes-dns 仅支持 http 或 https 协议")
+		}
+		scheme = s
+		target = rest
+	}
+	host, port, err := net.SplitHostPort(target)
 	number, portErr := strconv.ParseUint(port, 10, 16)
 	if err != nil || host == "" || portErr != nil || number == 0 {
 		return nil, errors.New("-nodes-dns 需要服务名和有效端口")
@@ -75,7 +84,7 @@ func NewNodeSource(entries, dnsAddress string) (func(context.Context) ([]Node, e
 		slices.SortFunc(ips, netip.Addr.Compare)
 		nodes := make([]Node, 0, len(ips))
 		for _, ip := range slices.Compact(ips) {
-			nodes = append(nodes, Node{Name: ip.String(), URL: "http://" + net.JoinHostPort(ip.String(), port) + "/routes/status"})
+			nodes = append(nodes, Node{Name: ip.String(), URL: scheme + "://" + net.JoinHostPort(ip.String(), port) + "/routes/status"})
 		}
 		return nodes, nil
 	}, nil
@@ -265,8 +274,19 @@ func routeDifferences(expected, reported []config.RouteSummary) []string {
 				{"鉴权", w.Auth, a.Auth}, {"协议", w.Type, a.Type}, {"负载均衡", w.LoadBalancer, a.LoadBalancer},
 				{"移除前缀", strconv.FormatBool(w.StripPrefix), strconv.FormatBool(a.StripPrefix)},
 				{"限流 QPS", strconv.Itoa(w.RateLimitQPS), strconv.Itoa(a.RateLimitQPS)},
+				{"限流维度", w.RateLimitKeyBy, a.RateLimitKeyBy},
+				{"并发上限", strconv.Itoa(w.MaxConcurrent), strconv.Itoa(a.MaxConcurrent)},
 				{"重试次数", strconv.Itoa(w.RetryCount), strconv.Itoa(a.RetryCount)},
+				{"重试条件", strings.Join(w.RetryConditions, ","), strings.Join(a.RetryConditions, ",")},
 				{"熔断", strconv.FormatBool(w.CircuitBreakerEnabled), strconv.FormatBool(a.CircuitBreakerEnabled)},
+				{"熔断阈值", strconv.Itoa(w.CircuitBreakerThreshold), strconv.Itoa(a.CircuitBreakerThreshold)},
+				{"熔断超时", w.CircuitBreakerTimeout, a.CircuitBreakerTimeout},
+				{"Hosts", strings.Join(w.Hosts, ","), strings.Join(a.Hosts, ",")},
+				{"Methods", strings.Join(w.Methods, ","), strings.Join(a.Methods, ",")},
+				{"慢启动", w.SlowStart, a.SlowStart},
+				{"流量镜像", fmt.Sprintf("%s/%.2f", w.MirrorService, w.MirrorRatio), fmt.Sprintf("%s/%.2f", a.MirrorService, a.MirrorRatio)},
+				{"Gzip压缩", strconv.FormatBool(w.CompressionEnabled), strconv.FormatBool(a.CompressionEnabled)},
+				{"缓存 TTL", w.CacheTTL, a.CacheTTL},
 			}
 			if a.CanaryServices == nil {
 				if len(w.CanaryServices) > 0 {

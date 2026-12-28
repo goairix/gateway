@@ -672,7 +672,9 @@ function RoutePage({ routes, selected, change, version, globalPrefix, mode, envi
     [importYAML, setImportYAML] = useState(''),
     [importResult, setImportResult] = useState(null),
     [importBusy, setImportBusy] = useState(false),
-    [importError, setImportError] = useState('')
+    [importError, setImportError] = useState(''),
+    [exportBusy, setExportBusy] = useState(false),
+    [exportError, setExportError] = useState('')
   const list = routes.filter(
     (r) =>
       (!selected || routeRole(r, selected)) &&
@@ -681,6 +683,40 @@ function RoutePage({ routes, selected, change, version, globalPrefix, mode, envi
         v.toLowerCase().includes(search.trim().toLowerCase()),
       ),
   )
+
+  async function runExportYAML() {
+    setExportBusy(true)
+    setExportError('')
+    try {
+      const response = await fetch('/api/config/export', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'X-Gateway-Console': '1' },
+      })
+      if (response.status === 401) {
+        window.dispatchEvent(new Event('session-ended'))
+        return
+      }
+      if (!response.ok) {
+        const data = await response.json().catch(() => null)
+        throw new Error(data?.error || '导出配置失败（HTTP ' + response.status + '）')
+      }
+      const blob = await response.blob()
+      const url = URL.createObjectURL(blob)
+      try {
+        const a = document.createElement('a')
+        a.href = url
+        a.download = 'gateway-routes.yaml'
+        a.click()
+      } finally {
+        URL.revokeObjectURL(url)
+      }
+    } catch (e) {
+      setExportError(e.message)
+    } finally {
+      setExportBusy(false)
+    }
+  }
 
   async function runImportPreview() {
     setImportBusy(true)
@@ -708,9 +744,9 @@ function RoutePage({ routes, selected, change, version, globalPrefix, mode, envi
             <GlobalPrefix value={globalPrefix} />
           </span>
           <div className="actions">
-            <a className="button-link" href="/api/config/export" download="gateway-routes.yaml">
-              导出 YAML
-            </a>
+            <button type="button" disabled={exportBusy} onClick={runExportYAML}>
+              {exportBusy ? '导出中…' : '导出 YAML'}
+            </button>
             <button type="button" onClick={() => setImportOpen((v) => !v)}>
               {importOpen ? '收起导入预览' : '导入 YAML 预览'}
             </button>
@@ -722,6 +758,11 @@ function RoutePage({ routes, selected, change, version, globalPrefix, mode, envi
             )}
           </div>
         </div>
+        {exportError && (
+          <p className="error" role="alert">
+            {exportError}
+          </p>
+        )}
         {importOpen && (
           <div className="import-box">
             <div className="import-head">
@@ -732,11 +773,17 @@ function RoutePage({ routes, selected, change, version, globalPrefix, mode, envi
                   type="file"
                   accept=".yaml,.yml,text/yaml"
                   onChange={async (e) => {
-                    const file = e.target.files?.[0]
-                    if (file) {
-                      setImportYAML(await file.text())
-                      setImportResult(null)
+                    const input = e.target
+                    const file = input.files?.[0]
+                    input.value = ''
+                    if (!file) return
+                    if (file.size > 256 * 1024) {
+                      setImportError('YAML 文件超过 256 KiB 大小限制')
+                      return
                     }
+                    setImportYAML(await file.text())
+                    setImportResult(null)
+                    setImportError('')
                   }}
                 />
               </label>
@@ -745,7 +792,11 @@ function RoutePage({ routes, selected, change, version, globalPrefix, mode, envi
               rows={7}
               placeholder={'粘贴路由 YAML（例如导出文件或 routes: [...] 片段），点击校验对比当前生效配置'}
               value={importYAML}
-              onChange={(e) => setImportYAML(e.target.value)}
+              onChange={(e) => {
+                setImportYAML(e.target.value)
+                setImportResult(null)
+                setImportError('')
+              }}
             />
             <div className="actions">
               <button

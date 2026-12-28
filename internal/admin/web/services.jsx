@@ -218,7 +218,17 @@ export default function Services({ inventory, nodes, canWrite, create, control, 
                 <tbody>
                   {[...detail.instances.entries()].flatMap(([key, { instance, reports }]) =>
                     reports.map((r, i) => {
-                      const cb = breakerMap.get(`${r.node}\0${detail.name}\0${r.instance.id}`)
+                      const bareSvc = detail.name.includes('.') ? detail.name.split('.')[0] : detail.name
+                      const cb =
+                        (r.instance.control_id &&
+                          breakerMap.get(`${r.node}\0${detail.name}\0${r.instance.control_id}`)) ||
+                        breakerMap.get(`${r.node}\0${detail.name}\0${r.instance.id}`) ||
+                        (bareSvc !== detail.name &&
+                          ((r.instance.control_id &&
+                            breakerMap.get(`${r.node}\0${bareSvc}\0${r.instance.control_id}`)) ||
+                            breakerMap.get(`${r.node}\0${bareSvc}\0${r.instance.id}`))) ||
+                        null
+                      const cbState = typeof cb?.state === 'string' && cb.state ? cb.state : 'unknown'
                       return (
                         <tr key={JSON.stringify([key, r.node, r.instance.id])}>
                           {i === 0 && (
@@ -241,14 +251,14 @@ export default function Services({ inventory, nodes, canWrite, create, control, 
                               <span
                                 className={
                                   'gov-pill ' +
-                                  (cb.state === 'open'
+                                  (cbState === 'open'
                                     ? 'cb'
-                                    : cb.state === 'half_open'
+                                    : cbState === 'half_open'
                                       ? 'limit'
                                       : 'cache')
                                 }
                               >
-                                {cb.state.toUpperCase()} ({cb.failures}/{cb.threshold})
+                                {cbState.toUpperCase()} ({cb.failures}/{cb.threshold})
                               </span>
                             ) : (
                               <span className="muted">—</span>

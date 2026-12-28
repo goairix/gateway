@@ -75,6 +75,9 @@ func (f RouteFields) validate() error {
 		return invalid("重试次数须在 0 到 10 之间")
 	}
 	if f.RetryConditions != nil {
+		if f.RetryCount != nil && *f.RetryCount > 0 && len(*f.RetryConditions) == 0 {
+			return invalid("启用重试时必须至少选择一项重试条件")
+		}
 		for _, cond := range *f.RetryConditions {
 			if !slices.Contains([]string{"5xx", "timeout", "connect_error"}, cond) {
 				return invalid("重试条件仅支持 5xx / timeout / connect_error")

@@ -53,19 +53,24 @@ func run(ctx context.Context, path, addr, env, nodes, nodesDNS, account string, 
 	if account == "" {
 		account = filepath.Join(filepath.Dir(path), "gateway-admin-account.json")
 	}
+	if err := admin.ValidateWebhookURL(webhookURL); err != nil {
+		return err
+	}
 	id, err := admin.OpenIdentity(account)
 	if err != nil {
 		return fmt.Errorf("读取管理员配置: %w", err)
 	}
 	console := admin.Console{Store: store, Nodes: targets, Environment: env, Token: os.Getenv("GATEWAY_STATUS_TOKEN"), Identity: id, SecureCookie: secureCookie, WebhookURL: webhookURL}
+	handler, closeConsole := console.HandlerWithClose()
 	srv := &http.Server{
-		Addr: addr, Handler: console.Handler(), ReadHeaderTimeout: 5 * time.Second,
+		Addr: addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second,
 	}
 	done := make(chan error, 1)
 	go func() { done <- srv.ListenAndServe() }()
 	select {
 	case err := <-done:
+		closeConsole(context.Background())
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
@@ -73,6 +78,8 @@ func run(ctx context.Context, path, addr, env, nodes, nodesDNS, account string, 
 	case <-ctx.Done():
 		stop, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		return srv.Shutdown(stop)
+		err := srv.Shutdown(stop)
+		closeConsole(stop)
+		return err
 	}
 }

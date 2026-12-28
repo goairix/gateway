@@ -157,4 +157,49 @@ routes:
 	if badPreview.Valid || badPreview.Error == "" {
 		t.Fatalf("expected invalid preview with error message, got %+v", badPreview)
 	}
+
+	// 4. Security hardening: YAML alias bomb, global auth_schemes injection, and duplicate route names must be rejected
+	for _, tc := range []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "YAML alias bomb",
+			yaml: "routes:\n  - &a {name: x, prefix: /x, service: s}\n  - *a\n",
+		},
+		{
+			name: "global auth_schemes injection",
+			yaml: "auth_schemes:\n  fake: {type: jwt, jwt: {secret: s, algorithms: [HS256]}}\nroutes:\n  - name: u\n    prefix: /u\n    service: s\n",
+		},
+		{
+			name: "duplicate route names",
+			yaml: "routes:\n  - name: dup\n    prefix: /a\n    service: s\n  - name: dup\n    prefix: /b\n    service: s\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := store.PreviewImportYAML(context.Background(), []byte(tc.yaml))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if res.Valid || res.Error == "" {
+				t.Fatalf("expected %s to be rejected, got %+v", tc.name, res)
+			}
+		})
+	}
+}
+
+func TestValidateWebhookURLBlocksMetadataAndCredentials(t *testing.T) {
+	for _, bad := range []string{
+		"http://169.254.169.254/latest/meta-data",
+		"https://user:pass@hooks.example.com/notify",
+		"ftp://hooks.example.com/notify",
+		"http://0.0.0.0:8080/hook",
+	} {
+		if err := ValidateWebhookURL(bad); err == nil {
+			t.Fatalf("expected ValidateWebhookURL(%q) to fail", bad)
+		}
+	}
+	if err := ValidateWebhookURL("https://hooks.example.com/services/abc"); err != nil {
+		t.Fatalf("expected valid webhook URL, got %v", err)
+	}
 }

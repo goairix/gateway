@@ -91,9 +91,27 @@ func OpenIdentity(path string) (*Identity, error) {
 	}, nil
 }
 
-func (id *Identity) allowAttempt(clientIP string) bool {
+func (id *Identity) isLockedOut(clientIP string) bool {
 	if clientIP == "" {
-		return true
+		return false
+	}
+	now := time.Now()
+	id.mu.Lock()
+	defer id.mu.Unlock()
+	entry, ok := id.attempts[clientIP]
+	if !ok {
+		return false
+	}
+	if now.Sub(entry.windowStart) >= adminAuthWindow {
+		delete(id.attempts, clientIP)
+		return false
+	}
+	return entry.count >= adminMaxAttemptsPerIP
+}
+
+func (id *Identity) recordFailure(clientIP string) {
+	if clientIP == "" {
+		return
 	}
 	now := time.Now()
 	id.mu.Lock()
@@ -105,26 +123,39 @@ func (id *Identity) allowAttempt(clientIP string) bool {
 		if now.Sub(entry.windowStart) >= adminAuthWindow {
 			entry.windowStart = now
 			entry.count = 1
-			return true
-		}
-		if entry.count >= adminMaxAttemptsPerIP {
-			return false
+			return
 		}
 		entry.count++
-		return true
+		return
 	}
 	if len(id.attempts) >= adminMaxTrackedAuthIPs {
+		var oldestKey string
+		var oldestTime time.Time
 		for k, e := range id.attempts {
 			if now.Sub(e.windowStart) >= adminAuthWindow {
 				delete(id.attempts, k)
+				continue
+			}
+			if oldestKey == "" || e.windowStart.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = e.windowStart
 			}
 		}
-		if len(id.attempts) >= adminMaxTrackedAuthIPs {
-			return false
+		// 达到容量上限时淘汰最旧条目而非全局锁死合法管理员，防止随机源 IP 洪泛导致 DoS。
+		if len(id.attempts) >= adminMaxTrackedAuthIPs && oldestKey != "" {
+			delete(id.attempts, oldestKey)
 		}
 	}
 	id.attempts[clientIP] = &authRateEntry{windowStart: now, count: 1}
-	return true
+}
+
+func (id *Identity) clearFailures(clientIP string) {
+	if clientIP == "" {
+		return
+	}
+	id.mu.Lock()
+	delete(id.attempts, clientIP)
+	id.mu.Unlock()
 }
 
 func (id *Identity) verify(name, password string) (bool, error) {
@@ -136,7 +167,7 @@ func (id *Identity) verifyForIP(remoteAddr, name, password string) (bool, error)
 	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
 		clientIP = host
 	}
-	if !id.allowAttempt(clientIP) {
+	if id.isLockedOut(clientIP) {
 		return false, errors.New("登录尝试过于频繁，请稍后重试")
 	}
 
@@ -153,7 +184,13 @@ func (id *Identity) verifyForIP(remoteAddr, name, password string) (bool, error)
 		sum := sha256.Sum256([]byte(password))
 		valid = bcrypt.CompareHashAndPassword(id.passwordHash, sum[:]) == nil
 	}
-	return valid && name == id.name, nil
+	authenticated := valid && name == id.name
+	if authenticated {
+		id.clearFailures(clientIP)
+	} else {
+		id.recordFailure(clientIP)
+	}
+	return authenticated, nil
 }
 
 func (id *Identity) newSession() string {

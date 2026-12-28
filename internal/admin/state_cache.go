@@ -10,7 +10,16 @@ import (
 type stateCache struct {
 	mu      sync.Mutex
 	current *stateRead
+	baseCtx context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
 }
+
+func newStateCache() *stateCache {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &stateCache{baseCtx: ctx, cancel: cancel}
+}
+
 type stateRead struct {
 	ready   chan struct{}
 	data    []byte
@@ -20,13 +29,20 @@ type stateRead struct {
 
 func (c *stateCache) read(ctx context.Context, load func(context.Context) ([]byte, error)) ([]byte, error) {
 	c.mu.Lock()
+	if c.baseCtx == nil {
+		c.baseCtx, c.cancel = context.WithCancel(context.Background())
+	}
 	r := c.current
 	if r == nil || (!r.expires.IsZero() && !time.Now().Before(r.expires)) {
 		r = &stateRead{ready: make(chan struct{})}
 		c.current = r
+		parent := c.baseCtx
+		c.wg.Add(1)
 		go func() {
-			// One disconnected tab must not cancel a refresh shared by other tabs.
-			bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+			defer c.wg.Done()
+			// One disconnected tab must not cancel a refresh shared by other tabs,
+			// but Console shutdown cleanly cancels parent so store.Close() never races.
+			bounded, cancel := context.WithTimeout(parent, 8*time.Second)
 			defer cancel()
 			data, err := load(bounded)
 			c.mu.Lock()
@@ -49,4 +65,25 @@ func (c *stateCache) invalidate() {
 	c.mu.Lock()
 	c.current = nil
 	c.mu.Unlock()
+}
+
+func (c *stateCache) close(ctx context.Context) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	cancel := c.cancel
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		c.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
