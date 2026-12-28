@@ -165,19 +165,37 @@ request_sign:
 
 ### auth_schemes — 认证方案
 
-默认模式或子路径规则启用 `required`、`optional` 时，认证方案必须存在且可用。JWT 需要请求头、密钥以及 HS256、HS384 或 HS512 算法。API Key 需要指定请求头或查询参数，网关仅检查是否提供值。OAuth2 需要 HTTP 或 HTTPS 内省地址。无效配置会阻止启动，运行中的网关会保留上一版处理链。
+默认模式或子路径规则启用 `required`、`optional` 时，认证方案必须存在且可用。
+- **JWT (`type: jwt`)**：支持对称算法（`HS256`/`HS384`/`HS512`，需配置 `secret`）与非对称算法（`RS256`/`RS384`/`RS512`、`ES256`/`ES384`/`ES512`、`EdDSA`，支持内联 `public_key_pem`、文件 `public_key_file` 或远程 `jwks_url` 自动缓存与密钥轮换），支持可选 `issuer` / `audience` 强校验。
+- **API Key (`type: api_key`)**：需指定 `header` 或 `query` 位置，且必须在 `keys` 中至少配置一个非空密钥（常量时间比对，未配密钥时 fail-closed 拒绝启动）。
+- **OAuth2 (`type: oauth2`)**：需配置 `http://` 或 `https://` 内省地址（RFC 7662）。
+- **项目自定义认证**：在 `internal/auth/` 下实现 `Authenticator` 与 `Driver` 并通过 `init()` 注册后，可直接在 `type` 中指定自定义类型名（详见 [开发与接入指南](developer-guide.md#44-项目自定义认证方式单文件扩展指南)）。
+
+无效配置会阻止启动，运行中的网关热更新失败时会保留上一版处理链。
 
 ```yaml
 auth_schemes:
-  # JWT 认证
+  # JWT 认证（对称 HMAC）
   app_user:
     type: "jwt"
     jwt:
       secret: "your-secret-key"
       algorithms: ["HS256"]
       header: "Authorization"
-      claims_to_headers:         # 将 JWT claims 映射到请求头传给后端
+      claims_to_headers:         # 将 JWT claims 映射到请求头传给后端（入站同名头会被强制清除）
         user_id: "X-User-Id"
+
+  # JWT 认证（非对称 + 远程 JWKS 自动轮换）
+  oidc_sso:
+    type: "jwt"
+    jwt:
+      algorithms: ["RS256", "ES256", "EdDSA"]
+      jwks_url: "https://idp.example.com/.well-known/jwks.json"
+      jwks_cache_ttl: 5m
+      issuer: "https://idp.example.com"
+      audience: "api-gateway"
+      claims_to_headers:
+        sub: "X-User-Id"
 
   # API Key 认证
   internal:
@@ -185,6 +203,8 @@ auth_schemes:
     api_key:
       header: "X-API-Key"       # 从 header 读取
       # query: "api_key"        # 或从 query 参数读取
+      keys:
+        - "${INTERNAL_API_KEY}" # 至少配置一个有效密钥（常量时间比对）
 
   # OAuth2 认证
   third_party:
@@ -200,6 +220,8 @@ auth_schemes:
 ---
 
 ## 服务发现
+
+支持 `static`、`etcd`、`consul`、`nacos`（兼容 v2 / v3）与 `k8s`（EndpointSlice）五种后端。下面列出最常用的 `static` 与 `etcd` 示例，完整多后端配置见 [开发与接入指南](developer-guide.md#1-服务发现后端配置)。
 
 ### static — 静态配置
 
@@ -268,32 +290,62 @@ func watchService(ctx context.Context, registry *etcd.Registry, name string, con
 ```yaml
 routes:
   - name: "user-api"
-    prefix: "/api/v1/users"        # URL 前缀匹配
+    prefix: "/api/v1/users"        # URL 前缀匹配（严格按路径段边界匹配）
+    hosts: ["api.example.com"]     # 可选：精确域名或通配符域名（*.example.com）
+    methods: ["GET", "POST"]       # 可选：限定 HTTP 方法
     strip_prefix: false             # 是否去掉前缀再转发
     service: "user-service"         # 后端服务名（对应 discovery 中的服务）
     type: "http"                    # 协议类型: http（默认）/ websocket / sse
     timeout: 5s                     # 请求超时
     load_balancer: "round_robin"    # 负载均衡策略
+    slow_start: 60s                 # 可选：新实例线性权重预热（10% -> 100%）
     max_request_body_size: 5242880  # 路由级请求体大小限制（可选，覆盖全局）
-    retry:                          # 重试配置
+    retry:                          # 重试配置（仅幂等方法）
       count: 2
-      conditions: ["5xx"]
+      conditions: ["5xx", "timeout", "connect_error"]
+    circuit_breaker:                # 可选：按服务实例熔断保护
+      enabled: true
+      threshold: 5
+      timeout: 30s
+    mirror:                         # 可选：异步旁路流量镜像（不阻塞主链路）
+      service: "user-shadow"
+      ratio: 0.1
+      timeout: 3s
+      max_concurrent: 64
     middleware:                      # 路由级中间件
+      concurrency:                  # 可选：路由级并发舱壁隔离（超限返回 503）
+        enabled: true
+        max_concurrent: 200
       auth:
         scheme: "app_user"
       rate_limit:
         enabled: true
         qps: 100
+        key_by: "ip"                # ip（默认）/ header / claim
+        # key_name: "X-Tenant-ID"   # key_by 为 header 或 claim 时必填
       request_sign:
         enabled: true
       ip_filter:
         mode: "whitelist"
         list: ["10.0.0.0/8"]
+      compression:                  # 可选：Gzip 响应压缩
+        enabled: true
+        min_length: 1024
+      cache:                        # 可选：热点 GET 响应缓存（有界 LRU + singleflight）
+        enabled: true
+        ttl: 30s
+        max_entries: 1000
       rewrite:
+        path_regex: '^/api/v1/users/(\d+)$'
+        path_replacement: '/v2/users/$1'
         add_headers:
           X-Gateway: "true"
         remove_headers:
           - "X-Internal"
+        add_response_headers:
+          X-Served-By: "goairix-gateway"
+        remove_response_headers:
+          - "Server"
 ```
 
 ### 负载均衡策略

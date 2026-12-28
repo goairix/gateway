@@ -1,9 +1,10 @@
 # Gateway
 
-Gateway 是一个面向生产的高性能无状态 Go API 网关（`v1.0 GA`）。它按路径段边界匹配路由，在网关侧完成安全清洗、IP 过滤、限流、认证、规范化请求签名与负载均衡，并通过专用连接池将 HTTP/HTTPS、WebSocket 或 SSE 请求转发至上游服务（支持幂等重试与实例级熔断）。
+Gateway 是一个面向生产的高性能无状态 Go API 网关（`v1.0 GA`）。它按路径段边界、Host 与 HTTP Method 匹配路由，在网关侧完成安全清洗、IP 过滤、并发舱壁、多维度限流、可插拔认证、规范化请求签名、Gzip 压缩、热点 GET 响应缓存、正则与响应头重写及负载均衡，并通过专用连接池将 HTTP/HTTPS、WebSocket 或 SSE 请求转发至上游服务（支持幂等重试、实例级熔断、慢启动预热与异步流量镜像）。
 
-- **多注册中心支持**：内置 `static`、`etcd`、`consul`、`nacos`（兼容 v2/v3）、`k8s`（EndpointSlice）五种服务发现后端，并提供零依赖 `discovery` 抽象与驱动注册表便于扩展。
-- **配套运维台 (`gateway-admin`)**：嵌入式 React SPA，支持路由查看/模拟、etcd 事务发布与回滚、多节点配置一致性核对、服务流量管控与实时流量统计。
+- **多注册中心支持**：内置 `static`、`etcd`、`consul`、`nacos`（兼容 v2/v3）、`k8s`（EndpointSlice）五种服务发现后端，统一收口在 `internal/discovery` 驱动注册表下便于扩展。
+- **可插拔认证抽象 (`internal/auth`)**：内置 `jwt`（HS/RS/ES/EdDSA + JWKS 自动轮换）、`api_key`（常量时间比对）与 `oauth2`（RFC 7662 内省）；按项目派生网关仓库时，只需在 `internal/auth/` 下单文件注册驱动即可无缝扩展专属认证方式。
+- **配套运维台 (`gateway-admin`)**：嵌入式 React SPA，支持路由查看/模拟、etcd 事务发布与回滚、多节点配置与熔断器状态核对、服务流量管控、YAML 脱敏导出/导入差异预览、变更 Webhook 通知与实时流量统计。
 - **独立客户端 SDK (`github.com/goairix/gateway/sdk`)**：零第三方依赖核心模块 + 四个按需引入的独立后端子模块（`sdk/etcd`、`sdk/consul`、`sdk/nacos`、`sdk/k8s`），供上游微服务注册、优雅排空（`draining`）与客户端服务发现。
 
 ## 文档导航
