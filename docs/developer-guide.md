@@ -88,12 +88,12 @@ discovery:
 
 ## 2. 扩展自定义服务发现后端
 
-`github.com/goairix/gateway/discovery` 为零第三方依赖公共包。新增后端只需实现 `discovery.Discovery` 并注册驱动：
+服务发现抽象位于 `internal/discovery`（零第三方依赖），在网关仓库内新增注册中心后端只需在 `internal/discovery/<backend>` 下实现 `discovery.Discovery` 并注册驱动，然后在 `cmd/gateway/main.go` 匿名导入即可：
 
 ```go
 package mybackend
 
-import "github.com/goairix/gateway/discovery"
+import "github.com/goairix/gateway/internal/discovery"
 
 func init() {
     discovery.Register("mybackend", func(raw any) (discovery.Discovery, error) {

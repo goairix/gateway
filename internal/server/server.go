@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 	"github.com/goairix/gateway/internal/config"
 	"github.com/goairix/gateway/internal/health"
 	"github.com/goairix/gateway/internal/middleware"

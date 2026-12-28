@@ -3,7 +3,7 @@ package loadbalancer
 import (
 	"net/http"
 
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 )
 
 // Balancer 定义负载均衡策略接口

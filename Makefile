@@ -38,7 +38,7 @@ build:
 	GOWORK=$(GOWORK) go build -trimpath -ldflags="-s -w" -o bin/registry-preflight ./cmd/registry-preflight
 
 bench:
-	GOWORK=$(GOWORK) go test -run='^$$' -bench=. -benchmem ./discovery/... ./internal/middleware/... ./internal/router/... ./internal/server/...
+	GOWORK=$(GOWORK) go test -run='^$$' -bench=. -benchmem ./internal/discovery/... ./internal/middleware/... ./internal/router/... ./internal/server/...
 
 clean:
 	rm -rf bin

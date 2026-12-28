@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 	"github.com/goairix/registry"
 	registryetcd "github.com/goairix/registry/backend/etcd"
 	clientv3 "go.etcd.io/etcd/client/v3"

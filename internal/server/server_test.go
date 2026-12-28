@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/goairix/gateway/internal/config"
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 )
 
 // mockDiscovery 用于测试的静态服务发现

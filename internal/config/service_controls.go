@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 )
 
 type ServiceControl = discovery.ServiceControl

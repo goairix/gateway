@@ -4,7 +4,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 )
 
 func TestLeastConnAcquire(t *testing.T) {

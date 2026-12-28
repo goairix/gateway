@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/goairix/gateway/internal/config"
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 )
 
 func TestGlobalRoutePrefixForwardAndReload(t *testing.T) {

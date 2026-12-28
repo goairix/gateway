@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/goairix/gateway/internal/config"
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 	"github.com/gorilla/websocket"
 )
 

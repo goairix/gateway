@@ -5,7 +5,7 @@ import (
 	"net"
 	"net/http"
 
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 )
 
 // IPHash 基于客户端 IP 哈希的负载均衡策略

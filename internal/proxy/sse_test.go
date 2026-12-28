@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/goairix/gateway/internal/config"
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 )
 
 // TestSSEProxy_Forward 测试 SSE 透明代理流式转发功能

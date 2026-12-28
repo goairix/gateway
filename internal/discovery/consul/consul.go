@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 	consulapi "github.com/hashicorp/consul/api"
 )
 

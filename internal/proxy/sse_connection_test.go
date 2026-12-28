@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 )
 
 // TestSSEProxy_ReusesBackendConnections 防止已完成的请求各自留下无法复用的后端连接。

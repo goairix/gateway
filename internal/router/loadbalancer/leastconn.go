@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"sync"
 
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 )
 
 type instanceKey struct {

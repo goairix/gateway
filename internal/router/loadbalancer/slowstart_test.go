@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 )
 
 func TestApplySlowStartLinearRampAndDefaultWeight(t *testing.T) {

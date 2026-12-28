@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 )
 
 // TestRoundRobin_Select 测试轮询策略按顺序循环选择实例

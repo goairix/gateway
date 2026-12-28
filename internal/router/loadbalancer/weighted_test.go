@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 )
 
 // TestWeightedRoundRobin_Proportional 测试加权轮询按权重比例分配流量

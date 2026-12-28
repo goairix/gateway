@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 )
 
 // TestHTTPProxy_Forward 测试 HTTP 反向代理基本转发功能

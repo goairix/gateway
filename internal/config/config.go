@@ -4,7 +4,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 	etcdsource "github.com/goairix/config/source/etcd"
 )
 

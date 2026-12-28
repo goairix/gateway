@@ -6,7 +6,7 @@
 
 ## 1. 模块与包可见性边界
 
-`gateway` 定位为 **Binary-first 网关服务 + 独立 Go 客户端 SDK + 可扩展服务发现抽象**：
+`gateway` 定位为 **Binary-first 网关服务 + 独立 Go 客户端 SDK**（根模块零公开 Go 包 API，内部实现全部收敛至 `internal/`）：
 
 ```text
 gateway/
@@ -14,12 +14,12 @@ gateway/
 │   ├── gateway/                # 数据面网关主程序（HTTP/HTTPS/SSE/WebSocket + 可选内网状态监听）
 │   ├── gateway-admin/          # 控制面运维台（嵌入式 React SPA + etcd 发布/回滚/巡检）
 │   └── registry-preflight/     # HTTP / gRPC 注册中心前缀冲突预检工具
-├── discovery/                  # 零第三方依赖的服务发现公共抽象、快照缓存与驱动注册表
-│   ├── etcd/                   # etcd 后端子包（复用 goairix/registry/backend/etcd，支持 TLS）
-│   ├── consul/                 # Consul 后端子包（Catalog + Health Blocking Query）
-│   ├── nacos/                  # Nacos 后端子包（兼容 Nacos v2 / v3 gRPC 推送 + 目录刷新）
-│   └── k8s/                    # Kubernetes 后端子包（EndpointSlice SharedIndexInformer）
 ├── internal/
+│   ├── discovery/              # 服务发现抽象、快照缓存与驱动注册表
+│   │   ├── etcd/               # etcd 后端子包（复用 goairix/registry/backend/etcd，支持 TLS）
+│   │   ├── consul/             # Consul 后端子包（Catalog + Health Blocking Query）
+│   │   ├── nacos/              # Nacos 后端子包（兼容 Nacos v2 / v3 gRPC 推送 + 目录刷新）
+│   │   └── k8s/                # Kubernetes 后端子包（EndpointSlice SharedIndexInformer）
 │   ├── config/                 # 配置加载、校验、路由策略与热更新
 │   ├── health/                 # /livez, /readyz, 脱敏 /health 探针
 │   ├── logger/                 # 纯 stdlib log/slog + otelslog（无磁盘轮转依赖）
@@ -38,7 +38,7 @@ gateway/
 ```
 
 **SemVer 稳定承诺**：
-- 根模块内部实现均收口至 `internal/`，对外仅承诺 `discovery/` 公共接口与 `cmd/*` 命令行/配置协议稳定性。
+- 根模块内部实现（含 `internal/discovery`）全部收口至 `internal/`，对外仅承诺 `cmd/*` 命令行参数、YAML 配置协议与 HTTP/探针/管理端接口的稳定性，不背负内部 Go 包 API 的历史包袱。
 - `github.com/goairix/gateway/sdk` 为零第三方依赖独立模块，四个后端分别作为独立子模块 `sdk/{etcd,consul,nacos,k8s}` 发布，业务方按需引入对应后端，不产生无关依赖传递。
 
 ---

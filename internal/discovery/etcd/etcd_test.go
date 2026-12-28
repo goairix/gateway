@@ -7,7 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 	"github.com/goairix/registry"
 )
 

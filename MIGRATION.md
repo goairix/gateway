@@ -8,8 +8,8 @@
 
 | 变更项 | v0.x | v1.0 GA | 迁移操作 |
 | --- | --- | --- | --- |
-| 根模块内部包 | `config`, `middleware`, `proxy`, `router`, `server`, `pkg/*` 为公开包 | 统一收口至 `internal/*` | 业务服务仅依赖独立模块 `github.com/goairix/gateway/sdk`；扩展注册中心只需依赖 `github.com/goairix/gateway/discovery` |
-| `discovery` 接口与子包 | `discovery.NewEtcdDiscovery` 在根 `discovery` 包，含无操作 `Watch()` | `discovery.Discovery` 移除 `Watch()`；后端拆分为 `discovery/{etcd,consul,nacos,k8s}` 子包并通过 `discovery.Open` 打开 | 使用 `discovery/etcd.New(...)` 或 `discovery.Open("etcd", cfg)` |
+| 根模块内部包 | `config`, `discovery`, `middleware`, `proxy`, `router`, `server`, `pkg/*` 为公开包 | 全部收口至 `internal/*`（根模块为纯二进制发布，零公开 Go 包 API） | 业务服务仅依赖独立模块 `github.com/goairix/gateway/sdk` 及按需后端子模块 `sdk/{etcd,consul,nacos,k8s}` |
+| 服务发现抽象与多后端 | `discovery.NewEtcdDiscovery` 在根 `discovery` 包，含无操作 `Watch()` | 收口至 `internal/discovery`，移除 `Watch()`，后端拆分为 `internal/discovery/{etcd,consul,nacos,k8s}` 并通过驱动注册表打开 | 网关通过 `gateway.yaml` 的 `discovery.type`（`static`/`etcd`/`consul`/`nacos`/`k8s`）切换后端 |
 
 ---
 

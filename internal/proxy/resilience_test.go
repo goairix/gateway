@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 	"github.com/goairix/gateway/internal/config"
 	"github.com/gorilla/websocket"
 )

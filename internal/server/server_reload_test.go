@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/goairix/gateway/internal/config"
-	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/discovery"
 )
 
 func TestServer_Reload(t *testing.T) {
