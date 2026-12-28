@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"errors"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -170,4 +172,42 @@ func (p *BreakerPool) Get(service, instanceID string, threshold int, timeout tim
 	metrics.SetCircuitBreakerState(service, StateClosed.String())
 	p.breakers[key] = cb
 	return cb
+}
+
+// BreakerSnapshot 描述单个服务实例的实时熔断器状态，供状态端点与管理端展示。
+type BreakerSnapshot struct {
+	Service    string `json:"service"`
+	InstanceID string `json:"instance_id"`
+	State      string `json:"state"`
+	Failures   int    `json:"failures"`
+	Threshold  int    `json:"threshold"`
+}
+
+// Snapshot 返回当前所有已初始化熔断器的有序状态快照。
+func (p *BreakerPool) Snapshot() []BreakerSnapshot {
+	p.mu.RLock()
+	out := make([]BreakerSnapshot, 0, len(p.breakers))
+	for k, cb := range p.breakers {
+		cb.mu.Lock()
+		state := cb.state
+		if state == StateOpen && time.Since(cb.lastFailure) > cb.timeout {
+			state = StateHalfOpen
+		}
+		out = append(out, BreakerSnapshot{
+			Service:    k.service,
+			InstanceID: k.instanceID,
+			State:      state.String(),
+			Failures:   cb.failures,
+			Threshold:  cb.threshold,
+		})
+		cb.mu.Unlock()
+	}
+	p.mu.RUnlock()
+	slices.SortFunc(out, func(a, b BreakerSnapshot) int {
+		if c := strings.Compare(a.Service, b.Service); c != 0 {
+			return c
+		}
+		return strings.Compare(a.InstanceID, b.InstanceID)
+	})
+	return out
 }

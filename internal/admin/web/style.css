@@ -1469,6 +1469,79 @@ dialog .diff {
   color: #b45309;
 }
 
+.gov-pill.bulkhead {
+  background: rgba(139, 92, 246, 0.14);
+  color: #6d28d9;
+}
+
+.gov-pill.mirror {
+  background: rgba(236, 72, 153, 0.14);
+  color: #be185d;
+}
+
+.gov-pill.cache {
+  background: rgba(20, 184, 166, 0.14);
+  color: #0f766e;
+}
+
+.button-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid var(--border, #d6dde6);
+  border-radius: 8px;
+  background: #fff;
+  color: inherit;
+  font-size: 13px;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.button-link:hover {
+  background: #f5f7fa;
+}
+
+.import-box {
+  margin: 0 0 14px;
+  padding: 14px;
+  border: 1px solid var(--border, #e2e8f0);
+  border-radius: 10px;
+  background: rgba(148, 163, 184, 0.05);
+  display: grid;
+  gap: 10px;
+}
+
+.import-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.import-box textarea {
+  width: 100%;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  padding: 10px;
+  border: 1px solid var(--border, #cbd5e1);
+  border-radius: 8px;
+  resize: vertical;
+}
+
+.file-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #1d4ed8;
+  cursor: pointer;
+}
+
+.file-pick input[type='file'] {
+  display: none;
+}
+
 .muted {
   color: var(--muted, #64748b);
   font-size: 12px;

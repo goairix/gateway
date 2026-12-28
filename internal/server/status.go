@@ -8,8 +8,9 @@ import (
 	"runtime/metrics"
 	"time"
 
-	"github.com/goairix/gateway/internal/config"
 	"github.com/goairix/gateway/discovery"
+	"github.com/goairix/gateway/internal/config"
+	"github.com/goairix/gateway/internal/proxy"
 )
 
 type RuntimeStatus struct {
@@ -22,6 +23,7 @@ type RouteStatus struct {
 	ServiceControls []config.ServiceControl `json:"service_controls"`
 	Traffic         *TrafficSnapshot        `json:"traffic,omitempty"`
 	Discovery       *discovery.Inventory    `json:"discovery,omitempty"`
+	CircuitBreakers []proxy.BreakerSnapshot `json:"circuit_breakers,omitempty"`
 	Runtime         *RuntimeStatus          `json:"runtime,omitempty"`
 	RoutePrefix     *string                 `json:"route_prefix,omitempty"`
 	Digest          string                  `json:"digest"`
@@ -82,6 +84,9 @@ func (s *Server) StatusHandler(token string) http.Handler {
 		if source, ok := s.discovery.(interface{ Inventory() discovery.Inventory }); ok {
 			inventory := source.Inventory()
 			status.Discovery = &inventory
+		}
+		if breakers := s.dispatcher.CircuitBreakerSnapshots(); len(breakers) > 0 {
+			status.CircuitBreakers = breakers
 		}
 		samples := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
 		metrics.Read(samples)

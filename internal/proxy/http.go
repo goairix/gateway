@@ -69,6 +69,14 @@ func NewHTTPProxy() *HTTPProxy {
 	}
 }
 
+// CircuitBreakerSnapshots 返回所有实例级熔断器的实时状态快照。
+func (p *HTTPProxy) CircuitBreakerSnapshots() []BreakerSnapshot {
+	if p == nil || p.breakers == nil {
+		return nil
+	}
+	return p.breakers.Snapshot()
+}
+
 func (p *HTTPProxy) transportFor(tlsCfg *discovery.TLSConfig) (*http.Transport, string, error) {
 	if tlsCfg == nil || (!tlsCfg.Enabled && tlsCfg.CAFile == "" && tlsCfg.CertFile == "" && tlsCfg.KeyFile == "" && tlsCfg.ServerName == "" && !tlsCfg.InsecureSkipVerify) {
 		return p.transport, "http", nil

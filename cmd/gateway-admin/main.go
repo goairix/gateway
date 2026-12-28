@@ -24,16 +24,20 @@ func main() {
 	nodesDNS := flag.String("nodes-dns", "", "通过 DNS 发现节点状态端点（服务名:端口），与 -nodes 互斥")
 	account := flag.String("account-file", "", "只读管理员配置，默认使用网关配置旁的 gateway-admin-account.json")
 	secureCookie := flag.Bool("secure-cookie", false, "HTTPS 反向代理后启用 Secure 会话 Cookie")
+	webhookURL := flag.String("webhook-url", "", "发布/回滚/服务控制变更事件 Webhook 通知地址（默认读取 GATEWAY_ADMIN_WEBHOOK_URL）")
 	flag.Parse()
+	if *webhookURL == "" {
+		*webhookURL = os.Getenv("GATEWAY_ADMIN_WEBHOOK_URL")
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if err := run(ctx, *path, *addr, *environment, *nodes, *nodesDNS, *account, *secureCookie); err != nil {
+	if err := run(ctx, *path, *addr, *environment, *nodes, *nodesDNS, *account, *secureCookie, *webhookURL); err != nil {
 		slog.Error("管理端退出", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, path, addr, env, nodes, nodesDNS, account string, secureCookie bool) error {
+func run(ctx context.Context, path, addr, env, nodes, nodesDNS, account string, secureCookie bool, webhookURL string) error {
 	targets, err := admin.NewNodeSource(nodes, nodesDNS)
 	if err != nil {
 		return err
@@ -53,7 +57,7 @@ func run(ctx context.Context, path, addr, env, nodes, nodesDNS, account string, 
 	if err != nil {
 		return fmt.Errorf("读取管理员配置: %w", err)
 	}
-	console := admin.Console{Store: store, Nodes: targets, Environment: env, Token: os.Getenv("GATEWAY_STATUS_TOKEN"), Identity: id, SecureCookie: secureCookie}
+	console := admin.Console{Store: store, Nodes: targets, Environment: env, Token: os.Getenv("GATEWAY_STATUS_TOKEN"), Identity: id, SecureCookie: secureCookie, WebhookURL: webhookURL}
 	srv := &http.Server{
 		Addr: addr, Handler: console.Handler(), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second,

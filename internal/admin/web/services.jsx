@@ -43,6 +43,12 @@ export default function Services({ inventory, nodes, canWrite, create, control, 
     }
   }
   for (const item of detail?.control?.instances || []) instances.set(item.id, item)
+  const breakerMap = new Map()
+  for (const n of nodes || []) {
+    for (const b of n.circuit_breakers || []) {
+      breakerMap.set(`${n.name}\0${b.service}\0${b.instance_id}`, b)
+    }
+  }
   return (
     <>
       <section className="card">
@@ -204,33 +210,55 @@ export default function Services({ inventory, nodes, canWrite, create, control, 
                     <th>实例地址 / ID</th>
                     <th>观测节点</th>
                     <th>来源 / 状态</th>
+                    <th>熔断器</th>
                     <th>权重</th>
                     <th>版本</th>
                   </tr>
                 </thead>
                 <tbody>
                   {[...detail.instances.entries()].flatMap(([key, { instance, reports }]) =>
-                    reports.map((r, i) => (
-                      <tr key={JSON.stringify([key, r.node, r.instance.id])}>
-                        {i === 0 && (
-                          <td rowSpan={reports.length}>
-                            <b>
-                              {(instance.host || '').includes(':')
-                                ? '[' + instance.host + ']'
-                                : instance.host}
-                              :{instance.port}
-                            </b>
-                            <small className="protocol">{instance.control_id || instance.id || '—'}</small>
+                    reports.map((r, i) => {
+                      const cb = breakerMap.get(`${r.node}\0${detail.name}\0${r.instance.id}`)
+                      return (
+                        <tr key={JSON.stringify([key, r.node, r.instance.id])}>
+                          {i === 0 && (
+                            <td rowSpan={reports.length}>
+                              <b>
+                                {(instance.host || '').includes(':')
+                                  ? '[' + instance.host + ']'
+                                  : instance.host}
+                                :{instance.port}
+                              </b>
+                              <small className="protocol">{instance.control_id || instance.id || '—'}</small>
+                            </td>
+                          )}
+                          <td>{r.node}</td>
+                          <td>
+                            {source(r.source)} · {registry(r)}
                           </td>
-                        )}
-                        <td>{r.node}</td>
-                        <td>
-                          {source(r.source)} · {registry(r)}
-                        </td>
-                        <td>{r.instance.weight ?? '—'}</td>
-                        <td>{r.instance.version || '—'}</td>
-                      </tr>
-                    )),
+                          <td>
+                            {cb ? (
+                              <span
+                                className={
+                                  'gov-pill ' +
+                                  (cb.state === 'open'
+                                    ? 'cb'
+                                    : cb.state === 'half_open'
+                                      ? 'limit'
+                                      : 'cache')
+                                }
+                              >
+                                {cb.state.toUpperCase()} ({cb.failures}/{cb.threshold})
+                              </span>
+                            ) : (
+                              <span className="muted">—</span>
+                            )}
+                          </td>
+                          <td>{r.instance.weight ?? '—'}</td>
+                          <td>{r.instance.version || '—'}</td>
+                        </tr>
+                      )
+                    }),
                   )}
                 </tbody>
               </table>

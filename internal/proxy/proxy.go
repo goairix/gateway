@@ -35,6 +35,14 @@ func (d *Dispatcher) Shutdown(ctx context.Context) error {
 	return d.wsProxy.Shutdown(ctx)
 }
 
+// CircuitBreakerSnapshots 返回当前节点所有实例级熔断器的实时状态。
+func (d *Dispatcher) CircuitBreakerSnapshots() []BreakerSnapshot {
+	if d == nil || d.httpProxy == nil {
+		return nil
+	}
+	return d.httpProxy.CircuitBreakerSnapshots()
+}
+
 // Forward 根据请求类型分发到对应的代理处理（单实例模式）。
 func (d *Dispatcher) Forward(w http.ResponseWriter, r *http.Request, route *config.RouteConfig, instance *discovery.ServiceInstance) {
 	d.ForwardWithSelector(w, r, route, instance, nil)

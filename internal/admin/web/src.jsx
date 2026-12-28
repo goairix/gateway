@@ -49,7 +49,13 @@ function GlobalPrefix({ value }) {
 
 function governanceBadges(route) {
   const tags = []
-  if (route.rate_limit_qps > 0) tags.push({ kind: 'limit', text: `限流 ${route.rate_limit_qps} QPS` })
+  if (route.rate_limit_qps > 0) {
+    const dim = route.rate_limit_key_by ? ` (${route.rate_limit_key_by})` : ''
+    tags.push({ kind: 'limit', text: `限流 ${route.rate_limit_qps} QPS${dim}` })
+  }
+  if (route.max_concurrent > 0) {
+    tags.push({ kind: 'bulkhead', text: `并发 ≤ ${route.max_concurrent}` })
+  }
   if (route.retry_count > 0) {
     const conds = route.retry_conditions?.length ? ` (${route.retry_conditions.join(',')})` : ''
     tags.push({ kind: 'retry', text: `重试 ${route.retry_count}次${conds}` })
@@ -59,6 +65,21 @@ function governanceBadges(route) {
       kind: 'cb',
       text: `熔断 ${route.circuit_breaker_threshold || 5}次/${route.circuit_breaker_timeout || '30s'}`,
     })
+  }
+  if (route.slow_start) {
+    tags.push({ kind: 'retry', text: `慢启动 ${route.slow_start}` })
+  }
+  if (route.mirror_service && route.mirror_ratio > 0) {
+    tags.push({
+      kind: 'mirror',
+      text: `镜像 ${route.mirror_service} (${Math.round(route.mirror_ratio * 100)}%)`,
+    })
+  }
+  if (route.compression_enabled) {
+    tags.push({ kind: 'cache', text: 'Gzip' })
+  }
+  if (route.cache_ttl) {
+    tags.push({ kind: 'cache', text: `缓存 ${route.cache_ttl}` })
   }
   return tags
 }
@@ -89,6 +110,12 @@ function RouteTable({ routes, change }) {
                 <td>
                   <code>{route.prefix}</code>
                   {route.strip_prefix && <small className="protocol">剥离前缀</small>}
+                  {route.hosts?.length > 0 && (
+                    <small className="protocol">Host · {route.hosts.join(', ')}</small>
+                  )}
+                  {route.methods?.length > 0 && (
+                    <small className="protocol">Method · {route.methods.join(', ')}</small>
+                  )}
                 </td>
                 <td>
                   {route.type === 'websocket' ? 'WebSocket' : (route.type || 'http').toUpperCase()}
@@ -640,7 +667,12 @@ function locationView() {
 
 function RoutePage({ routes, selected, change, version, globalPrefix, mode, environment }) {
   const [search, setSearch] = useState(''),
-    [protocol, setProtocol] = useState('')
+    [protocol, setProtocol] = useState(''),
+    [importOpen, setImportOpen] = useState(false),
+    [importYAML, setImportYAML] = useState(''),
+    [importResult, setImportResult] = useState(null),
+    [importBusy, setImportBusy] = useState(false),
+    [importError, setImportError] = useState('')
   const list = routes.filter(
     (r) =>
       (!selected || routeRole(r, selected)) &&
@@ -649,6 +681,21 @@ function RoutePage({ routes, selected, change, version, globalPrefix, mode, envi
         v.toLowerCase().includes(search.trim().toLowerCase()),
       ),
   )
+
+  async function runImportPreview() {
+    setImportBusy(true)
+    setImportError('')
+    setImportResult(null)
+    try {
+      const res = await api('config/import/preview', { yaml: importYAML })
+      setImportResult(res)
+    } catch (e) {
+      setImportError(e.message)
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
   return (
     <>
       <section className="card">
@@ -660,13 +707,108 @@ function RoutePage({ routes, selected, change, version, globalPrefix, mode, envi
           <span className="route-context caption">
             <GlobalPrefix value={globalPrefix} />
           </span>
-          {change && (
-            <button className="primary" onClick={() => change('create', null, selected)}>
-              <Icon name="add" size={15} />
-              新增路由
+          <div className="actions">
+            <a className="button-link" href="/api/config/export" download="gateway-routes.yaml">
+              导出 YAML
+            </a>
+            <button type="button" onClick={() => setImportOpen((v) => !v)}>
+              {importOpen ? '收起导入预览' : '导入 YAML 预览'}
             </button>
-          )}
+            {change && (
+              <button className="primary" onClick={() => change('create', null, selected)}>
+                <Icon name="add" size={15} />
+                新增路由
+              </button>
+            )}
+          </div>
         </div>
+        {importOpen && (
+          <div className="import-box">
+            <div className="import-head">
+              <strong>YAML 配置校验与差异预览</strong>
+              <label className="file-pick">
+                读取本地 .yaml 文件
+                <input
+                  type="file"
+                  accept=".yaml,.yml,text/yaml"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0]
+                    if (file) {
+                      setImportYAML(await file.text())
+                      setImportResult(null)
+                    }
+                  }}
+                />
+              </label>
+            </div>
+            <textarea
+              rows={7}
+              placeholder={'粘贴路由 YAML（例如导出文件或 routes: [...] 片段），点击校验对比当前生效配置'}
+              value={importYAML}
+              onChange={(e) => setImportYAML(e.target.value)}
+            />
+            <div className="actions">
+              <button
+                type="button"
+                className="primary"
+                disabled={importBusy || !importYAML.trim()}
+                onClick={runImportPreview}
+              >
+                {importBusy ? '校验中…' : '校验并对比差异'}
+              </button>
+            </div>
+            {importError && (
+              <p className="error" role="alert">
+                {importError}
+              </p>
+            )}
+            {importResult && (
+              <div className="diff">
+                {importResult.valid ? (
+                  <>
+                    <p>
+                      <strong>校验通过</strong> · 共 {importResult.route_count} 条路由、
+                      {importResult.control_count} 条服务控制
+                    </p>
+                    {!importResult.added_routes?.length &&
+                    !importResult.modified_routes?.length &&
+                    !importResult.removed_routes?.length &&
+                    !importResult.control_changes?.length ? (
+                      <p className="muted">与当前生效配置无差异</p>
+                    ) : (
+                      <ul>
+                        {importResult.added_routes?.map((x) => (
+                          <li key={'+' + x}>
+                            <span className="gov-pill cache">新增</span> {x}
+                          </li>
+                        ))}
+                        {importResult.modified_routes?.map((x) => (
+                          <li key={'~' + x}>
+                            <span className="gov-pill limit">变更</span> {x}
+                          </li>
+                        ))}
+                        {importResult.removed_routes?.map((x) => (
+                          <li key={'-' + x}>
+                            <span className="gov-pill cb">移除</span> {x}
+                          </li>
+                        ))}
+                        {importResult.control_changes?.map((x) => (
+                          <li key={'c' + x}>
+                            <span className="gov-pill retry">服务控制</span> {x}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </>
+                ) : (
+                  <p className="error" role="alert">
+                    校验失败：{importResult.error}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         <div className="filters">
           <Search label="搜索路由、路径或服务" value={search} set={setSearch} />
           <FilterChoices
@@ -824,13 +966,16 @@ function NodeDetails({ node }) {
           {node.state !== 'unreachable' && (
             <>
               <div className="node-sections" role="group" aria-label="节点详情">
-                {Object.entries({ routes: '生效路由', metrics: '运行指标', controls: '服务控制' }).map(
-                  ([k, v]) => (
-                    <button key={k} aria-pressed={k === section} onClick={() => setSection(k)}>
-                      {v}
-                    </button>
-                  ),
-                )}
+                {Object.entries({
+                  routes: '生效路由',
+                  metrics: '运行指标',
+                  controls: '服务控制',
+                  breakers: `熔断器状态${node.circuit_breakers?.length ? ` (${node.circuit_breakers.length})` : ''}`,
+                }).map(([k, v]) => (
+                  <button key={k} aria-pressed={k === section} onClick={() => setSection(k)}>
+                    {v}
+                  </button>
+                ))}
               </div>
               {section === 'routes' && (
                 <>
@@ -928,6 +1073,54 @@ function NodeDetails({ node }) {
                   <p className="empty">
                     {node.service_controls == null ? '节点未上报服务控制' : '该节点没有服务控制覆盖'}
                   </p>
+                ))}
+              {section === 'breakers' &&
+                (node.circuit_breakers?.length ? (
+                  <div className="scroll">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>服务</th>
+                          <th>实例 ID</th>
+                          <th>熔断器状态</th>
+                          <th>失败计数 / 阈值</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {node.circuit_breakers.map((b) => (
+                          <tr key={b.service + ':' + b.instance_id}>
+                            <td className="strong">{b.service}</td>
+                            <td>
+                              <code>{b.instance_id}</code>
+                            </td>
+                            <td>
+                              <span
+                                className={
+                                  'gov-pill ' +
+                                  (b.state === 'open'
+                                    ? 'cb'
+                                    : b.state === 'half_open'
+                                      ? 'limit'
+                                      : 'cache')
+                                }
+                              >
+                                {b.state === 'open'
+                                  ? 'OPEN (已熔断)'
+                                  : b.state === 'half_open'
+                                    ? 'HALF-OPEN (探测中)'
+                                    : 'CLOSED (正常)'}
+                              </span>
+                            </td>
+                            <td>
+                              {b.failures} / {b.threshold}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p className="empty">该节点暂无已触发或已初始化的实例级熔断器</p>
                 ))}
             </>
           )}

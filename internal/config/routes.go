@@ -72,15 +72,24 @@ type RouteSummary struct {
 	CanaryServices          []string `json:"canary_services"`
 	Name                    string   `json:"name"`
 	Prefix                  string   `json:"prefix"`
+	Hosts                   []string `json:"hosts,omitempty"`
+	Methods                 []string `json:"methods,omitempty"`
 	Service                 string   `json:"service"`
 	Timeout                 string   `json:"timeout"`
 	Auth                    string   `json:"auth"`
 	Type                    string   `json:"type"`
 	LoadBalancer            string   `json:"load_balancer"`
+	SlowStart               string   `json:"slow_start,omitempty"`
 	StripPrefix             bool     `json:"strip_prefix"`
 	AuthScheme              string   `json:"auth_scheme"`
 	AuthMode                string   `json:"auth_mode"`
 	RateLimitQPS            int      `json:"rate_limit_qps,omitempty"`
+	RateLimitKeyBy          string   `json:"rate_limit_key_by,omitempty"`
+	MaxConcurrent           int      `json:"max_concurrent,omitempty"`
+	MirrorService           string   `json:"mirror_service,omitempty"`
+	MirrorRatio             float64  `json:"mirror_ratio,omitempty"`
+	CompressionEnabled      bool     `json:"compression_enabled,omitempty"`
+	CacheTTL                string   `json:"cache_ttl,omitempty"`
 	RetryCount              int      `json:"retry_count,omitempty"`
 	RetryConditions         []string `json:"retry_conditions,omitempty"`
 	CircuitBreakerEnabled   bool     `json:"circuit_breaker_enabled,omitempty"`
@@ -93,8 +102,12 @@ func SummarizeRoutes(routes []RouteConfig) []RouteSummary {
 	for _, r := range routes {
 		route := RouteSummary{
 			CanaryServices: []string{},
-			Name:           r.Name, Prefix: r.Prefix, Service: r.Service, Timeout: r.Timeout.String(),
+			Name:           r.Name, Prefix: r.Prefix, Hosts: slices.Clone(r.Hosts), Methods: slices.Clone(r.Methods),
+			Service: r.Service, Timeout: r.Timeout.String(),
 			Type: r.Type, LoadBalancer: r.LoadBalancer, StripPrefix: r.StripPrefix, Auth: "未配置",
+		}
+		if r.SlowStart > 0 {
+			route.SlowStart = r.SlowStart.String()
 		}
 		for _, rule := range r.Canary {
 			if rule.Service != "" && !slices.Contains(route.CanaryServices, rule.Service) {
@@ -113,6 +126,26 @@ func SummarizeRoutes(routes []RouteConfig) []RouteSummary {
 		}
 		if rl := r.Middleware.RateLimit; rl != nil && rl.Enabled && rl.QPS > 0 {
 			route.RateLimitQPS = rl.QPS
+			if rl.KeyBy != "" && rl.KeyBy != "ip" {
+				route.RateLimitKeyBy = rl.KeyBy
+			}
+		}
+		if conc := r.Middleware.Concurrency; conc != nil && conc.Enabled && conc.MaxConcurrent > 0 {
+			route.MaxConcurrent = conc.MaxConcurrent
+		}
+		if r.Mirror != nil && r.Mirror.Ratio > 0 && r.Mirror.Service != "" {
+			route.MirrorService = r.Mirror.Service
+			route.MirrorRatio = r.Mirror.Ratio
+		}
+		if comp := r.Middleware.Compression; comp != nil && comp.Enabled {
+			route.CompressionEnabled = true
+		}
+		if cache := r.Middleware.Cache; cache != nil && cache.Enabled {
+			ttl := cache.TTL
+			if ttl <= 0 {
+				ttl = 30 * 1e9
+			}
+			route.CacheTTL = ttl.String()
 		}
 		if r.Retry.Count > 0 {
 			route.RetryCount = r.Retry.Count

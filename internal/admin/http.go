@@ -21,10 +21,12 @@ var frontend embed.FS
 
 type Console struct {
 	cache              *stateCache
+	webhook            *webhookNotifier
 	Store              *Store
 	Environment, Token string
 	Identity           *Identity
 	SecureCookie       bool
+	WebhookURL         string
 	Nodes              func(context.Context) ([]Node, error)
 }
 
@@ -40,6 +42,7 @@ func fail(w http.ResponseWriter, status int, message string) {
 
 func (c Console) Handler() http.Handler {
 	c.cache = &stateCache{}
+	c.webhook = newWebhookNotifier(c.WebhookURL)
 	mux := http.NewServeMux()
 	dist, err := fs.Sub(frontend, "web/dist")
 	if err != nil {
@@ -53,6 +56,8 @@ func (c Console) Handler() http.Handler {
 	mux.HandleFunc("POST /api/logout", c.logout)
 	mux.HandleFunc("GET /api/session", c.require(c.session))
 	mux.HandleFunc("GET /api/state", c.require(c.state))
+	mux.HandleFunc("GET /api/config/export", c.require(c.exportConfig))
+	mux.HandleFunc("POST /api/config/import/preview", c.require(c.previewImport))
 	mux.HandleFunc("GET /api/cases", c.require(c.listCases))
 	mux.HandleFunc("POST /api/cases/run", c.require(c.runCases))
 	mux.HandleFunc("POST /api/cases/save", c.require(c.saveCase))
@@ -146,8 +151,62 @@ func (c Console) change(w http.ResponseWriter, r *http.Request, action string) {
 	case action == "preview":
 		respond(w, 200, map[string]any{"changes": changes})
 	default:
+		target := change.Route
+		if target == "" {
+			target = change.Service
+		}
+		c.webhook.Notify(WebhookEvent{
+			Event:       "gateway.config." + action,
+			Environment: c.Environment,
+			Actor:       c.Identity.name,
+			Operation:   change.Operation,
+			Target:      target,
+			Reason:      change.Reason,
+			RollbackID:  change.RollbackID,
+			Changes:     changes,
+			Time:        time.Now().UTC(),
+		})
 		respond(w, 200, map[string]bool{"ok": true})
 	}
+}
+
+func (c Console) exportConfig(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	data, err := c.Store.ExportYAML(ctx)
+	if err != nil {
+		fail(w, 503, "导出配置失败")
+		return
+	}
+	w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="gateway-routes.yaml"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (c Console) previewImport(w http.ResponseWriter, r *http.Request) {
+	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if media != "application/json" {
+		fail(w, 415, "请求需要使用 JSON")
+		return
+	}
+	var payload struct {
+		YAML string `json:"yaml"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&payload); err != nil || dec.Decode(&struct{}{}) != io.EOF {
+		fail(w, 400, "无效的 JSON 请求")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	preview, err := c.Store.PreviewImportYAML(ctx, []byte(payload.YAML))
+	if err != nil {
+		fail(w, 503, "读取当前配置失败")
+		return
+	}
+	respond(w, http.StatusOK, preview)
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
