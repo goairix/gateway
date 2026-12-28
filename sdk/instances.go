@@ -296,7 +296,8 @@ func compareInstanceID(instance ServiceInstance, id string) int {
 
 func equalInstance(a, b ServiceInstance) bool {
 	return a.ID == b.ID && a.Name == b.Name && a.Host == b.Host && a.Port == b.Port &&
-		a.Weight == b.Weight && a.Version == b.Version && equalMetadata(a.Metadata, b.Metadata)
+		a.Weight == b.Weight && a.Version == b.Version && a.Status == b.Status &&
+		a.RegisteredAt.Equal(b.RegisteredAt) && equalMetadata(a.Metadata, b.Metadata)
 }
 
 func equalMetadata(a, b map[string]string) bool {

@@ -353,3 +353,103 @@ func TestLegacyHTTPKeyAndBracketedHost(t *testing.T) {
 		})
 	}
 }
+
+func TestSetStatusDrainingAndRegisteredAtIntegration(t *testing.T) {
+	endpoint := os.Getenv("GATEWAY_SDK_TEST_ETCD")
+	if endpoint == "" {
+		t.Skip("requires GATEWAY_SDK_TEST_ETCD")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	probe, err := clientv3.New(clientv3.Config{Endpoints: []string{endpoint}, DialTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+
+	prefix := "/gateway-sdk-tests/" + uuid.NewString() + "/"
+	r, err := etcd.NewRegistry([]string{endpoint}, etcd.WithPrefix(prefix), etcd.WithTTL(5*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	inst := sdk.ServiceInstance{Name: "orders", ID: "drain-one", Host: "127.0.0.1", Port: 8081, Weight: 2, Version: "v1"}
+	registered, err := r.Register(ctx, inst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if registered.Status != sdk.StatusUp {
+		t.Fatalf("registered status = %q, want %q", registered.Status, sdk.StatusUp)
+	}
+
+	set, err := r.GetInstances(ctx, inst.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor := func(label string, check func() bool) {
+		t.Helper()
+		for !check() {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("%s: %v", label, ctx.Err())
+			case <-time.After(15 * time.Millisecond):
+			}
+		}
+	}
+
+	waitFor("visible as up", func() bool { return len(set.All()) == 1 })
+	key := prefix + inst.Name + "/" + inst.ID
+	resp, err := probe.Get(ctx, key)
+	if err != nil || len(resp.Kvs) != 1 {
+		t.Fatalf("probe.Get(%q) = %+v, %v", key, resp, err)
+	}
+	initialLease := resp.Kvs[0].Lease
+	var wire struct {
+		Status       string `json:"status"`
+		RegisteredAt string `json:"registered_at"`
+	}
+	if err := json.Unmarshal(resp.Kvs[0].Value, &wire); err != nil {
+		t.Fatal(err)
+	}
+	wantTime, err := time.Parse(time.RFC3339Nano, wire.RegisteredAt)
+	if err != nil {
+		t.Fatalf("parse registered_at %q: %v", wire.RegisteredAt, err)
+	}
+	got := set.All()[0]
+	if got.RegisteredAt.IsZero() || !got.RegisteredAt.Equal(wantTime) || got.Status != sdk.StatusUp {
+		t.Fatalf("discovered = %+v, want status=up registered_at=%v", got, wantTime)
+	}
+
+	// 切换为 draining：保留 etcd 键与原租约，且 GetInstances 自动剔除。
+	if err := r.SetStatus(ctx, registered, sdk.StatusDraining); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("filtered while draining", func() bool { return len(set.All()) == 0 })
+	resp, err = probe.Get(ctx, key)
+	if err != nil || len(resp.Kvs) != 1 {
+		t.Fatalf("draining key missing: %+v, %v", resp, err)
+	}
+	if resp.Kvs[0].Lease != initialLease {
+		t.Fatalf("draining replaced lease: got %d, want %d", resp.Kvs[0].Lease, initialLease)
+	}
+	if err := json.Unmarshal(resp.Kvs[0].Value, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire.Status != sdk.StatusDraining {
+		t.Fatalf("etcd wire status = %q, want %q", wire.Status, sdk.StatusDraining)
+	}
+
+	// 切回 up：原租约与 RegisteredAt 保持不变，且重新可见。
+	if err := r.SetStatus(ctx, registered, sdk.StatusUp); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("visible again after restore up", func() bool { return len(set.All()) == 1 })
+	resp, err = probe.Get(ctx, key)
+	if err != nil || len(resp.Kvs) != 1 || resp.Kvs[0].Lease != initialLease {
+		t.Fatalf("restored key/lease mismatch: %+v, %v", resp, err)
+	}
+	if restored := set.All()[0]; !restored.RegisteredAt.Equal(wantTime) || restored.Status != sdk.StatusUp {
+		t.Fatalf("restored instance = %+v, want registered_at=%v status=up", restored, wantTime)
+	}
+}

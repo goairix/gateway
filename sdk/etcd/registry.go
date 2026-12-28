@@ -90,6 +90,7 @@ type instanceKey struct{ name, id string }
 // 同一实例的并发操作等待上一次调用返回，其他实例可独立注册。
 type registration struct {
 	handle   registry.Registration
+	base     *registry.Instance // 最近确认提交的注册基线，供 SetStatus 克隆更新。
 	last     *registry.Instance // 最近确认提交的 SDK 参数，独立于运维修改的实例状态。
 	busy     chan struct{}
 	retiring bool
@@ -97,17 +98,19 @@ type registration struct {
 
 // Registry 基于共享 etcd 后端实现 SDK 的注册与实例选择接口。
 type Registry struct {
-	backend   backend
-	opts      *options
-	ctx       context.Context
-	cancel    context.CancelFunc
-	mu        sync.RWMutex
-	instances map[instanceKey]*registration
-	discovery map[string]*serviceDiscovery
-	closed    bool
-	closeOnce sync.Once
-	closeErr  error
-	wg        sync.WaitGroup
+	backend             backend
+	opts                *options
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	mu                  sync.RWMutex
+	instances           map[instanceKey]*registration
+	discovery           map[string]*serviceDiscovery
+	closed              bool
+	closeOnce           sync.Once
+	closeErr            error
+	wg                  sync.WaitGroup
+	retryInitialBackoff time.Duration
+	retryMaxBackoff     time.Duration
 }
 
 // NewRegistry 创建 etcd 服务注册器。
@@ -128,7 +131,16 @@ func newRegistry(b backend, o *options) *Registry {
 		o.dialTimeout = 5 * time.Second
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Registry{backend: b, opts: o, ctx: ctx, cancel: cancel, instances: make(map[instanceKey]*registration), discovery: make(map[string]*serviceDiscovery)}
+	return &Registry{
+		backend:             b,
+		opts:                o,
+		ctx:                 ctx,
+		cancel:              cancel,
+		instances:           make(map[instanceKey]*registration),
+		discovery:           make(map[string]*serviceDiscovery),
+		retryInitialBackoff: defaultRetryInitialBackoff,
+		retryMaxBackoff:     defaultRetryMaxBackoff,
+	}
 }
 
 // Register 保留实例 ID，相同服务和 ID 的后续调用更新既有注册。
@@ -139,16 +151,82 @@ func (r *Registry) Register(ctx context.Context, i sdk.ServiceInstance) (sdk.Ser
 	if i.Weight <= 0 {
 		i.Weight = 1
 	}
+	if i.Status == "" {
+		i.Status = sdk.StatusUp
+	}
 	host := i.Host
 	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") && strings.Contains(host, ":") {
 		host = host[1 : len(host)-1]
 	}
 	v := registry.Instance{Scope: registry.Scope{Namespace: r.opts.prefix, Protocol: registry.HTTP, Name: i.Name}, ID: i.ID,
-		Address: net.JoinHostPort(host, strconv.Itoa(i.Port)), Weight: i.Weight, Version: i.Version, Status: "up", Metadata: maps.Clone(i.Metadata)}
+		Address: net.JoinHostPort(host, strconv.Itoa(i.Port)), Weight: i.Weight, Version: i.Version, Status: i.Status, Metadata: maps.Clone(i.Metadata)}
 	if err := r.changeRegistration(ctx, instanceKey{i.Name, i.ID}, &v); err != nil {
 		return sdk.ServiceInstance{}, err
 	}
 	return i, nil
+}
+
+// SetStatus 在保留租约的前提下动态更新已注册实例状态（如切为 StatusDraining 通知网关摘流）。
+func (r *Registry) SetStatus(ctx context.Context, i sdk.ServiceInstance, status string) error {
+	if i.ID == "" {
+		return fmt.Errorf("实例 ID 不能为空")
+	}
+	if status == "" {
+		return fmt.Errorf("实例状态不能为空")
+	}
+	key := instanceKey{i.Name, i.ID}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		r.mu.Lock()
+		if r.closed {
+			r.mu.Unlock()
+			return context.Canceled
+		}
+		entry := r.instances[key]
+		if entry == nil {
+			r.mu.Unlock()
+			return fmt.Errorf("实例 %s/%s 未注册", i.Name, i.ID)
+		}
+		if wait := entry.busy; wait != nil {
+			r.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-r.ctx.Done():
+				continue
+			case <-wait:
+				continue
+			}
+		}
+		if entry.handle == nil || entry.retiring || entry.base == nil {
+			r.mu.Unlock()
+			return fmt.Errorf("实例 %s/%s 未注册", i.Name, i.ID)
+		}
+		entry.busy = make(chan struct{})
+		r.wg.Add(1)
+		r.mu.Unlock()
+
+		updated := entry.base.Clone()
+		updated.Status = status
+
+		op, cancel := context.WithTimeout(ctx, r.opts.dialTimeout)
+		unlink := context.AfterFunc(r.ctx, cancel)
+		err := r.applyRegistration(op, entry, &updated)
+		unlink()
+		cancel()
+
+		r.mu.Lock()
+		if entry.handle == nil {
+			delete(r.instances, key)
+		}
+		close(entry.busy)
+		entry.busy = nil
+		r.mu.Unlock()
+		r.wg.Done()
+		return err
+	}
 }
 
 // Deregister 停止续租并撤销该实例的租约。
@@ -222,6 +300,8 @@ func (r *Registry) applyRegistration(ctx context.Context, entry *registration, v
 			return err
 		}
 		entry.handle = nil
+		entry.base = nil
+		entry.last = nil
 		entry.retiring = false
 		if v == nil {
 			return nil
@@ -229,7 +309,8 @@ func (r *Registry) applyRegistration(ctx context.Context, entry *registration, v
 	}
 	if entry.handle != nil {
 		last := entry.last
-		if last != nil && last.Address == v.Address && last.Version == v.Version && last.Weight == v.Weight && maps.Equal(last.Metadata, v.Metadata) {
+		if last != nil && last.Address == v.Address && last.Version == v.Version &&
+			last.Weight == v.Weight && last.Status == v.Status && maps.Equal(last.Metadata, v.Metadata) {
 			return nil
 		}
 		if err := entry.handle.Update(ctx, *v); err != nil {
@@ -237,6 +318,7 @@ func (r *Registry) applyRegistration(ctx context.Context, entry *registration, v
 			entry.last = nil
 			return err
 		}
+		entry.base = v
 		entry.last = v
 		return nil
 	}
@@ -248,7 +330,7 @@ func (r *Registry) applyRegistration(ctx context.Context, entry *registration, v
 	if err != nil {
 		return err
 	}
-	entry.handle, entry.last = handle, v
+	entry.handle, entry.base, entry.last = handle, v, v
 	return nil
 }
 

@@ -118,11 +118,26 @@ func (d *serviceDiscovery) waitInstances(ctx context.Context) (*sdk.InstanceSet,
 	return d.set, nil
 }
 
+const (
+	defaultRetryInitialBackoff = time.Second
+	defaultRetryMaxBackoff     = 10 * time.Second
+)
+
 func (r *Registry) discoveryLoop(ctx context.Context, d *serviceDiscovery) {
 	defer r.wg.Done()
 	defer close(d.done)
 	scope := registry.Scope{Namespace: r.opts.prefix, Protocol: registry.HTTP, Name: d.name}
 	first := true
+	initialBackoff := r.retryInitialBackoff
+	if initialBackoff <= 0 {
+		initialBackoff = defaultRetryInitialBackoff
+	}
+	maxBackoff := r.retryMaxBackoff
+	if maxBackoff < initialBackoff {
+		maxBackoff = max(defaultRetryMaxBackoff, initialBackoff)
+	}
+	backoff := initialBackoff
+	prevSubscribeFailed := false
 	for {
 		read, cancel := context.WithTimeout(ctx, r.opts.dialTimeout)
 		sub, err := r.backend.Subscribe(read, scope)
@@ -138,25 +153,46 @@ func (r *Registry) discoveryLoop(ctx context.Context, d *serviceDiscovery) {
 			first = false
 		}
 		if err == nil {
-			defer sub.Close()
-			for {
+			if prevSubscribeFailed {
+				backoff = initialBackoff
+				prevSubscribeFailed = false
+			}
+			closed := false
+			receivedUpdate := false
+			for !closed {
 				select {
 				case <-ctx.Done():
+					sub.Close()
 					return
 				case snapshot, ok := <-sub.Updates():
 					if !ok {
-						return
+						closed = true
+						continue
 					}
+					receivedUpdate = true
+					backoff = initialBackoff
 					d.apply(snapshot)
 				}
 			}
+			sub.Close()
+			if ctx.Err() != nil {
+				return
+			}
+			if receivedUpdate {
+				backoff = initialBackoff
+			}
+		} else {
+			prevSubscribeFailed = true
 		}
-		// GetInstances 保留首次加载错误，后台重试直到取得可用快照。
+		// 首次加载失败或订阅通道异常关闭后，按指数退避重试直到重新建立订阅或 ctx 取消。
+		timer := time.NewTimer(backoff)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(time.Second):
+		case <-timer.C:
 		}
+		backoff = min(backoff*2, maxBackoff)
 	}
 }
 
@@ -166,7 +202,7 @@ func (d *serviceDiscovery) apply(s registry.Snapshot) {
 	}
 	instances := make([]sdk.ServiceInstance, 0, len(s.Instances))
 	for _, v := range s.Instances {
-		if v.Status != "" && v.Status != "up" {
+		if v.Status != "" && v.Status != sdk.StatusUp {
 			continue
 		}
 		host, raw, err := net.SplitHostPort(v.Address)
@@ -180,7 +216,17 @@ func (d *serviceDiscovery) apply(s registry.Snapshot) {
 		if err != nil {
 			continue
 		}
-		instances = append(instances, sdk.ServiceInstance{Name: v.Name, ID: v.ID, Host: host, Port: port, Weight: v.Weight, Version: v.Version, Metadata: v.Metadata})
+		instances = append(instances, sdk.ServiceInstance{
+			Name:         v.Name,
+			ID:           v.ID,
+			Host:         host,
+			Port:         port,
+			Weight:       v.Weight,
+			Version:      v.Version,
+			Status:       v.Status,
+			RegisteredAt: v.RegisteredAt,
+			Metadata:     v.Metadata,
+		})
 	}
 	d.set.Update(instances)
 }
