@@ -1,0 +1,35 @@
+.PHONY: all test test-root test-sdk test-web vet build build-web bench clean
+
+GOWORK ?= off
+
+all: vet test build
+
+vet:
+	GOWORK=$(GOWORK) go vet ./...
+	cd sdk && GOWORK=$(GOWORK) go vet ./...
+
+test: test-root test-sdk
+
+test-root:
+	GOWORK=$(GOWORK) go test -race -count=1 ./...
+
+test-sdk:
+	cd sdk && GOWORK=$(GOWORK) go test -race -count=1 ./...
+
+test-web:
+	cd internal/admin/web && npm test
+
+build-web:
+	cd internal/admin/web && npm ci && npm run build
+
+build:
+	@mkdir -p bin
+	GOWORK=$(GOWORK) go build -trimpath -ldflags="-s -w" -o bin/gateway ./cmd/gateway
+	GOWORK=$(GOWORK) go build -trimpath -ldflags="-s -w" -o bin/gateway-admin ./cmd/gateway-admin
+	GOWORK=$(GOWORK) go build -trimpath -ldflags="-s -w" -o bin/registry-preflight ./cmd/registry-preflight
+
+bench:
+	GOWORK=$(GOWORK) go test -run='^$$' -bench=. -benchmem ./discovery/... ./internal/middleware/... ./internal/router/... ./internal/server/...
+
+clean:
+	rm -rf bin

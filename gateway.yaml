@@ -1,24 +1,33 @@
 # ============================================================
-# 网关配置文件
+# 网关示例配置文件（生产部署请务必覆盖敏感密钥与调试项）
 # ============================================================
 
 # 配置中心可选。不配置时读取此文件；使用 etcd 时在此指定 config_center 或设置 CONFIG_CENTER_*。
 # config_center:
 #   type: etcd
 #   etcd:
-#     endpoints: ["http://127.0.0.1:2379"]
+#     endpoints: ["https://127.0.0.1:2379"]
 #     key: "/gateway.yaml"
 
 # 服务器配置
 server:
   # route_prefix: "/v1"             # 全局入口前缀，匹配业务路由前移除
   listen: ":8080"                    # 监听地址
-  max_request_body_size: 10485760    # 请求体最大字节数（10MB）
+  max_request_body_size: 10485760    # 请求体最大字节数（默认 10 MiB）
   shutdown_timeout: 30s              # 优雅关闭超时时间
+  read_header_timeout: 5s            # 读取请求头超时（防 Slowloris）
+  read_timeout: 15s                  # 读取请求超时
+  write_timeout: 30s                 # 写入响应超时（SSE 流会自动解除）
+  idle_timeout: 120s                 # Keep-Alive 空闲超时
+  trusted_proxies: []                # 可信 L7 代理 CIDR（如 ["10.0.0.0/8"]），空表示仅信任 RemoteAddr
+  # tls:                             # 可选：启用网关 HTTPS 监听
+  #   enabled: true
+  #   cert_file: "/etc/gateway/tls/server.crt"
+  #   key_file: "/etc/gateway/tls/server.key"
 
-# 日志配置
+# 日志配置（纯 slog JSON/Text 输出至 stderr，支持 OTLP 导出）
 log:
-  debug: true                        # 是否开启 debug 模式
+  debug: false                       # 生产环境保持 false（JSON 格式输出）；true 为 Text + Debug 级别
   level: "info"                      # 日志级别: debug, info, warn, error
   otlp_enabled: false                # 同时向 Collector 上报网关日志
   exporter:
@@ -29,6 +38,7 @@ log:
 telemetry:
   enabled: false
   service_name: "gateway"            # 上报的服务名称
+  trust_legacy_headers: false        # 默认不信任外部 X-Trace-Id 强制采样（防 OTLP 采样 DoS）
   exporter:
     type: "otlp"
     protocol: "grpc"                 # 导出协议: grpc 或 http
@@ -45,15 +55,15 @@ metrics:
     protocol: "grpc"                 # 导出协议: grpc 或 http
     endpoint: "localhost:4317"       # OTel Collector 地址
 
-# 健康检查
+# 健康检查（网关同时内置 /livez 与 /readyz K8s 探针）
 health:
-  path: "/health"                    # 健康检查端点路径
+  path: "/health"                    # 脱敏健康检查端点路径
   check:
-    - name: "discovery"              # 检查项: 服务发现可用性
+    - name: "discovery"              # 检查项: 服务发现连通性
 
 # 跨域资源共享（CORS）
 cors:
-  allowed_origins: ["*"]             # 允许的来源域名，* 表示全部
+  allowed_origins: ["http://localhost:3000"] # 生产环境请填写确切的前端域名（同时作用于 WebSocket Origin 校验）
   allowed_methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]
   allowed_headers: ["Authorization", "Content-Type"]
   max_age: 3600                      # 预检请求缓存时间（秒）
@@ -61,34 +71,41 @@ cors:
 # IP 过滤
 ip_filter:
   mode: "blacklist"                  # 过滤模式: blacklist（黑名单）或 whitelist（白名单）
-  list: []                           # IP 列表
+  list: []                           # IP/CIDR 列表
 
 # 限流
 rate_limit:
-  storage: "local"                   # 存储方式: local（本地内存）
-  algorithm: "sliding_window"        # 限流算法: sliding_window（滑动窗口）
+  storage: "local"                   # 存储方式: local（本地分片内存）
+  algorithm: "sliding_window"        # 限流算法: sliding_window 或 token_bucket
+  max_keys: 100000                   # 最大追踪客户端 IP 数（防内存膨胀）
 
-# 请求签名验证
+# 请求签名验证（规范化签名：METHOD\nPATH\nQUERY\nTIMESTAMP\nSHA256_HEX(BODY)）
 request_sign:
   enabled: false                     # 是否启用请求签名
-  algorithm: "hmac-sha256"           # 签名算法
+  algorithm: "hmac-sha256"           # 签名算法: hmac-sha256 或 hmac-sha512
   sign_header: "X-Signature"         # 签名请求头
   timestamp_header: "X-Timestamp"    # 时间戳请求头
   expire: 300                        # 签名有效期（秒）
+  # secret: "REPLACE_WITH_STRONG_SECRET"
 
 # 认证方案定义
 auth_schemes:
   app_user:                          # 方案名称，路由中通过 scheme 引用
     type: "jwt"
     jwt:
-      secret: "your-secret-key"      # JWT 密钥
-      algorithms: ["HS256"]          # 签名算法
+      secret: "REPLACE_ME_IN_PRODUCTION" # 生产部署请通过配置中心或密钥管理替换
+      algorithms: ["HS256"]          # 允许的签名算法: HS256 / HS384 / HS512
       header: "Authorization"        # 携带 token 的请求头
-      claims_to_headers:             # 将 JWT claims 映射到请求头传递给后端
+      claims_to_headers:             # 将校验后的 JWT claims 映射到上游请求头（入站同名头会被自动清除）
         user_id: "X-User-Id"
+  # partner_api:
+  #   type: "api_key"
+  #   api_key:
+  #     header: "X-API-Key"
+  #     keys: ["REPLACE_WITH_SECRET_API_KEY"]
 
 # 服务发现
-# type: static（静态配置）或 etcd（etcd 注册中心）
+# type 支持: static / etcd / consul / nacos / k8s
 discovery:
   type: "static"
   static:
@@ -97,31 +114,53 @@ discovery:
         - host: "127.0.0.1"
           port: 8081
           weight: 1
-  etcd: # etcd 服务发现配置示例
-    endpoints:
-      - "localhost:2379"
-    prefix: "/services"
-    timeout: 5s
-    username: ""
-    password: ""
+  # etcd:
+  #   endpoints: ["https://127.0.0.1:2379"]
+  #   prefix: "/services"
+  #   timeout: 5s
+  #   username: ""
+  #   password: ""
+  #   tls:
+  #     enabled: true
+  #     ca_file: "/etc/gateway/tls/etcd-ca.crt"
+  # consul:
+  #   address: "127.0.0.1:8500"
+  #   scheme: "http"
+  #   tag: "http"
+  #   refresh_interval: 5s
+  # nacos:
+  #   addresses: ["127.0.0.1:8848"]
+  #   namespace_id: ""
+  #   group_name: "DEFAULT_GROUP"
+  # k8s:
+  #   namespace: "default"
+  #   port_name: "http"
 
 # 路由配置
 routes:
   - name: "user-service"             # 路由名称
-    prefix: "/api/v1/users"          # 匹配的 URL 前缀
-    service: "user-service"          # 对应的后端服务名（discovery 中定义）
+    prefix: "/api/v1/users"          # 匹配的 URL 前缀（严格按路径段边界匹配）
+    service: "user-service"          # 对应的后端服务名
+    type: "http"                     # 协议类型: http / sse / websocket
     timeout: 5s                      # 请求超时时间
-    load_balancer: "round_robin"     # 负载均衡策略: round_robin, random, weighted
+    load_balancer: "round_robin"     # 负载均衡策略: round_robin, random, weighted, ip_hash, least_conn
+    # retry:                         # 可选：幂等请求失败自动切换实例重试
+    #   count: 2
+    #   conditions: ["5xx", "timeout"]
+    # circuit_breaker:               # 可选：按服务实例熔断保护
+    #   enabled: true
+    #   threshold: 5
+    #   timeout: 30s
     middleware:                       # 路由级中间件
       auth:
         scheme: "app_user"           # 引用 auth_schemes 中定义的认证方案
-        mode: "required"             # 默认鉴权模式: required（必须鉴权）/ optional（可选）/ none（跳过）
-        rules:                       # 子路径鉴权规则覆盖（可选，按顺序匹配，首条命中生效）
-          - path: "/login"           # 精确匹配: /api/v1/users/login 无需鉴权
+        mode: "required"             # 默认鉴权模式: required / optional / none
+        rules:                       # 子路径鉴权规则覆盖（按顺序匹配，首条命中生效）
+          - path: "/login"
             mode: "none"
-          - path: "/register"        # 精确匹配: /api/v1/users/register 无需鉴权
+          - path: "/register"
             mode: "none"
-          - path: "/public/*"        # 通配符匹配: /api/v1/users/public/ 下所有路径无需鉴权
+          - path: "/public/*"
             mode: "none"
-          - path: "/feed"            # 精确匹配: /api/v1/users/feed 鉴权可选
+          - path: "/feed"
             mode: "optional"

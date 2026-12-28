@@ -60,7 +60,7 @@ log:
     endpoint: "localhost:4317"
 ```
 
-开启 `log.otlp_enabled` 后，Zap 业务日志及 slog 访问日志会按 `log.exporter` 的设置批量发送到 Collector。带有请求上下文的日志可通过 trace ID 和 span ID 关联。
+开启 `log.otlp_enabled` 后，网关的 `slog` 结构化日志（生产 JSON / debug Text，输出至 `stderr`）会按 `log.exporter` 的设置同步批量发送到 Collector。带有请求上下文的日志会自动关联 `trace_id` 和 `span_id`。
 
 ### telemetry — 链路追踪（OpenTelemetry）
 

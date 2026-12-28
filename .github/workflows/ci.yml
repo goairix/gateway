@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main, 'feat/**']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  go-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module:
+          - .
+          - sdk
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+
+      - name: Vet, build, and test (${{ matrix.module }})
+        working-directory: ${{ matrix.module }}
+        env:
+          GOWORK: 'off'
+          GOTOOLCHAIN: local
+        run: |
+          go vet ./...
+          go build ./...
+          go test -race -count=1 -timeout=10m ./...
+
+      - name: Dependency hygiene check
+        if: ${{ matrix.module == '.' }}
+        run: |
+          ! grep -E 'file-rotatelogs|github\.com/pkg/errors|otelzap' go.mod
+
+  web-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: internal/admin/web
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: internal/admin/web/package-lock.json
+
+      - name: Install, test, and build admin SPA
+        run: |
+          npm ci
+          npm test
+          npm run build

@@ -24,6 +24,7 @@ spec:
     spec:
       automountServiceAccountToken: false
       securityContext:
+        runAsNonRoot: true
         fsGroup: 65532
       containers:
         - name: gateway-admin
@@ -40,8 +41,23 @@ spec:
                   key: token
           ports:
             - {name: http, containerPort: 9090}
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 2
           readinessProbe:
-            httpGet: {path: /, port: http}
+            httpGet: {path: /healthz, port: http}
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 2
           securityContext:
             runAsNonRoot: true
             allowPrivilegeEscalation: false

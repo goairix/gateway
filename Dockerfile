@@ -96,15 +96,12 @@ WORKDIR /app
 COPY --from=builder /out/gateway /app/gateway
 COPY --chown=gateway:gateway gateway.yaml /app/gateway.yaml
 
-RUN mkdir -p /app/var/logs \
-    && chown -R gateway:gateway /app
-
 USER gateway
 
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-    CMD wget -qO- "http://127.0.0.1:8080/health" >/dev/null || exit 1
+    CMD wget -qO- "http://127.0.0.1:8080/readyz" >/dev/null || exit 1
 
 ENTRYPOINT ["/app/gateway"]
 CMD ["-config=/app/gateway.yaml"]
